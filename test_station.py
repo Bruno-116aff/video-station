@@ -49,21 +49,21 @@ class StationTest(unittest.TestCase):
         return [p for p in (self.disk / "01_Архив").rglob("*") if p.is_file()]
 
     def test_import_verifies_and_skips_duplicates(self):
-        self.assertIn("Добавлено: 1", self.station("import", self.card, "--name", "озеро"))
-        self.assertIn("уже были: 1", self.station("import", self.card, "--name", "озеро"))
+        self.assertIn("Добавлено: 1", self.station("import", self.card, "--name", "озеро", "--no-gpt"))
+        self.assertIn("уже были: 1", self.station("import", self.card, "--name", "озеро", "--no-gpt"))
         copy, = self.archived()
         self.assertEqual(copy.read_bytes(), (self.card / "DJI_0001.MP4").read_bytes())
         self.assertEqual(list((self.disk / "00_Входящие").iterdir()), [])
 
     def test_broken_file_is_reported(self):
         (self.card / "bad.mp4").write_text("x")
-        self.assertIn("НЕ очищай", self.station("import", self.card, "--name", "озеро", code=1))
+        self.assertIn("НЕ очищай", self.station("import", self.card, "--name", "озеро", "--no-gpt", code=1))
         self.assertEqual(len(self.archived()), 1)
         self.assertTrue((self.card / "bad.mp4").exists())
 
     def test_inbox_import_moves_files(self):
         (self.card / "DJI_0001.MP4").rename(self.disk / "00_Входящие" / "phone.mp4")
-        self.station("import", "--name", "дом")
+        self.station("import", "--name", "дом", "--no-gpt")
         self.assertEqual([p.name for p in self.archived()], ["phone.mp4"])
 
     def test_inbox_sorts_itself(self):
@@ -73,7 +73,7 @@ class StationTest(unittest.TestCase):
         old = inbox / "HDZ_0001.mov"
         video(old, "testsrc2=s=640x480:r=30:d=2", created="1980-01-01T00:00:00Z")
         os.utime(old, (0, 0))
-        self.station("import")
+        self.station("import", "--no-gpt")
         folders = {p.name: p.parent.name for p in self.archived()}
         self.assertEqual(folders["DJI_0001.MP4"], "2026-12-20_синематик")
         self.assertTrue(folders["HDZ_0001.mov"].endswith("_акро_дата-импорта"))
@@ -86,13 +86,12 @@ class StationTest(unittest.TestCase):
         self.assertEqual((info["width"], info["height"]), (180, 320))
 
     def test_catalog_works_without_disk(self):
-        self.station("import", self.card, "--name", "озеро")
-        self.station("frames")
+        self.station("import", self.card, "--name", "озеро", "--no-gpt")
         self.disk.rename(self.base / "unplugged")
         self.assertIn("Найдено: 1", self.station("search", "ОЗЕРО"))
         self.station("rate", "DJI_0001", 5)
         self.assertIn("не подключён", self.station("import", self.card, "--name", "x", code=1))
-        self.assertIn("не подключён", self.station("frames", code=1))
+        self.assertIn("фрагментов: 1", self.station("index", "--no-gpt"))
         self.assertTrue((self.card / "DJI_0001.MP4").exists())
 
 

@@ -139,7 +139,7 @@ class MontageTest(unittest.TestCase):
         video(card / "DJI_0001.MP4", "testsrc2=s=1280x720:r=60:d=12")
         video(card / "HDZ_0002.MOV", "smptebars=s=640x480:r=60:d=6")
         self.run_it(STATION, "init", self.disk)
-        self.run_it(STATION, "import", card, "--name", "озеро", "--date", "2026-12-20")
+        self.run_it(STATION, "import", card, "--name", "озеро", "--date", "2026-12-20", "--no-gpt")
         click_track(self.base / "track.wav", 120, 0.25, 20)
         self.run_it(MONTAGE, "new", "Мой ролик", "--music", self.base / "track.wav")
         self.folder = self.base / "home" / "projects" / "Мой-ролик"

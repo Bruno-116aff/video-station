@@ -988,17 +988,11 @@ def cmd_final(db, args):
 
 
 def cmd_clean(db, args):
-    """Удаляет с ПК только то, что можно создать заново."""
+    """Удаляет черновики и кадры отбора. Лёгкие копии остаются: они нужны библиотеке."""
     folder = project_folder(args.project)
     freed = 0
     files = list(folder.glob("draft-*.mp4"))
-    marks = read_marks(db, folder)
-    used = {mark["clip"]["hash"] for mark in marks + read_auto(db, folder, marks)}
-    if (folder / "picks.json").exists():
-        picks = json.loads((folder / "picks.json").read_text(encoding="utf-8"))
-        used |= {item["clip"] for item in picks}
     files += (folder / "pick").glob("*.jpg")
-    files += [proxy_path(digest) for digest in used]
     for file in files:
         if file.exists():
             freed += file.stat().st_size
