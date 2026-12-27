@@ -68,10 +68,17 @@ class StationError(Exception):
 
 
 def find_tool(name):
-    """Ищет программу сначала в папке tools, потом в системе."""
+    """Ищет программу в папке tools, потом в системе, а Codex ещё и в его приложении."""
     file = name + (".exe" if os.name == "nt" else "")
     local = sorted(p for p in TOOLS.rglob(file) if p.is_file())
-    return str(local[0]) if local else shutil.which(name)
+    if local:
+        return str(local[0])
+    path = shutil.which(name)
+    if not path and name == "codex" and os.environ.get("LOCALAPPDATA"):
+        # Приложение Codex хранит программу в папке, имя которой меняется при обновлениях.
+        copies = (Path(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/bin").glob("*/" + file)
+        path = max(map(str, copies), key=os.path.getmtime, default=None)
+    return path
 
 
 def need_tool(name):
