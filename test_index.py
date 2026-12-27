@@ -102,7 +102,7 @@ class IndexTest(unittest.TestCase):
 
         answer = {"shots": [shot(n + 1) for n in range(len(rows))]}
         answer["shots"][1].update(subject="</script>", grade="слабый", light="ночь")
-        answer["shots"][2].update(problems=["смаз"])
+        answer["shots"][2].update(problems=["смаз"], tags=["вид сверху"])
         with mock.patch.object(index, "ask_codex", side_effect=StationError("лимит")):
             self.assertEqual(index.update(self.db), 1)
         with mock.patch.object(index, "ask_codex", return_value=answer) as ask:
@@ -112,6 +112,7 @@ class IndexTest(unittest.TestCase):
         self.assertEqual(len(index.find(self.db, ["закаты", "башня"])), len(rows) - 1)
         self.assertEqual([row["id"] for row in index.find(self.db, ["ночью"])], [rows[1]["id"]])
         self.assertEqual([row["grade"] for row in index.segments(self.db)][-2:], ["обычный", "слабый"])
+        self.assertEqual(index.find(self.db, ["сверху"])[0]["size"], "вид сверху")
         clip = self.db.execute("SELECT * FROM clips").fetchone()
         self.assertIn("дом с башней", clip["description"])
         page = (self.home / "library.html").read_text("utf-8")

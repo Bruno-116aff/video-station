@@ -54,7 +54,7 @@ subject: главный предмет, 2–4 слова в нижнем рег�
 {known}what: одно предложение, что видно и что происходит. Длину и скорость не пиши.
 light: свет в кадре. «ночь», если небо чёрное или место освещают только лампы, «сумерки», если
 солнца уже нет, а небо ещё светлое.
-size: крупность. «средний», если предмет занимает от трети кадра, «близкий», если почти весь кадр, «вид сверху» только если камера смотрит отвесно вниз.
+size: крупность плана, «вид сверху» только если камера смотрит отвесно вниз.
 mood: одно-два слова, настроение.
 use: куда годится фрагмент. Начало сразу показывает место или цепляет, финал спокойный и завершает,
 переход это быстрый проход, поворот или перекрытие кадра предметом. Не подходит никуда: пустой список.
@@ -120,7 +120,7 @@ def move_words(side, pace, far=0.0, near=0.0):
     x, y, zoom = side
     speed = "медленно" if pace < 0.08 else "быстро" if pace > 0.3 else "средне"
     # При повороте и пролёте боком даль и близкое уходят в одну сторону, при облёте навстречу.
-    if far * near < 0 and min(abs(far), abs(near)) > 0.02 and abs(far - near) > 1.5 * abs(zoom):
+    if far * near < 0 and min(abs(far), abs(near)) > 0.02 and abs(far - near) > 3 * abs(zoom):
         return f"облёт, {speed}"
     if max(pace, abs(x), abs(y), abs(zoom)) < 0.012:
         return "почти на месте"
@@ -131,6 +131,17 @@ def move_words(side, pace, far=0.0, near=0.0):
     if words[0][0] < pace / 4:
         return f"меняется, {speed}"
     return f"{' и '.join(word for size, word in words if size >= words[0][0] / 2)}, {speed}"
+
+
+def travel(rows, first, last):
+    """Направление и обычная скорость камеры в отрезке."""
+    pace = statistics.median(motion.speed_at(rows, i) for i in range(first, last))
+    far, near = middle(rows, first, last, ("far", "near"))
+    move = move_words(middle(rows, first, last), pace, far, near)
+    if move.startswith("облёт"):  # встречные движения гасят друг друга в общей скорости
+        pace = max(pace, (abs(far) + abs(near)) / 2)
+        move = move_words(middle(rows, first, last), pace, far, near)
+    return {"move": move, "speed": round(pace, 3)}
 
 
 def seen_from_above(move):
@@ -173,12 +184,10 @@ def measure_clip(proxy, duration):
         smeared /= max(1, len(clear))
         fast = sum(speed > 0.5 for speed in speeds) / len(speeds)
         dirty = changes[first:last]
-        pace = statistics.median(speeds)
         tail = max(start, end - 0.8)
         found.append({
             "start": round(start, 2), "end": round(end, 2),
-            "move": move_words(middle(rows, first, last), pace, *middle(rows, first, last, ("far", "near"))),
-            "speed": round(pace, 3),
+            **travel(rows, first, last),
             "rough": round(motion.roughness(rows, first, last), 3),
             "motion_in": json.dumps(middle(rows, first, min(last, first + 6))),
             "motion_out": json.dumps(middle(rows, max(first, last - 6), last)),
@@ -266,6 +275,8 @@ def save_shot(db, segment, shot):
         shot["problems"].append("смаз")
     if shot["grade"] == "сильный" and {"смаз", "помехи"} & set(shot["problems"]):
         shot["grade"] = "обычный"
+    if "вид сверху" in shot["tags"]:
+        shot["size"] = "вид сверху"
     values = [", ".join(shot[key]) if isinstance(shot[key], list) else shot[key].strip()
               for key in FIELDS]
     move = seen_from_above(segment["move"]) if shot["size"] == "вид сверху" else segment["move"]
