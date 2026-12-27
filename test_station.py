@@ -6,31 +6,44 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from station import find_tool
+from station import PROJECT, find_tool
 
 SCRIPT = Path(__file__).with_name("station.py")
 
 
+def temp_folder(test):
+    """Временная папка внутри проекта, чтобы ничего не оставлять в системе."""
+    parent = PROJECT / "data" / "tmp"
+    parent.mkdir(parents=True, exist_ok=True)
+    temp = tempfile.TemporaryDirectory(dir=parent)
+    test.addCleanup(temp.cleanup)
+    return Path(temp.name)
+
+
+def video(path, source):
+    subprocess.run([find_tool("ffmpeg") or "ffmpeg", "-v", "error", "-f", "lavfi", "-i", source,
+                    "-metadata", "creation_time=2026-12-20T10:00:00Z", str(path)], check=True)
+
+
+def run_script(test, script, home, *args, code=0):
+    result = subprocess.run([sys.executable, "-B", str(script), *map(str, args)],
+                            env=dict(os.environ, VIDEOSTATION_HOME=str(home)),
+                            capture_output=True, text=True, encoding="utf-8")
+    test.assertEqual(result.returncode, code, result.stdout + result.stderr)
+    return result.stdout + result.stderr
+
+
 class StationTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
+        self.base = temp_folder(self)
         self.disk, self.card = self.base / "disk", self.base / "card"
         self.disk.mkdir()
         self.card.mkdir()
-        subprocess.run(
-            [find_tool("ffmpeg") or "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3",
-             "-metadata", "creation_time=2026-12-20T10:00:00Z", str(self.card / "DJI_0001.MP4")],
-            check=True)
+        video(self.card / "DJI_0001.MP4", "testsrc2=s=320x180:r=30:d=3")
         self.station("init", self.disk)
 
     def station(self, *args, code=0):
-        env = dict(os.environ, VIDEOSTATION_HOME=str(self.base / "home"))
-        result = subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], env=env,
-                                capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
-        return result.stdout + result.stderr
+        return run_script(self, SCRIPT, self.base / "home", *args, code=code)
 
     def archived(self):
         return [p for p in (self.disk / "01_Архив").rglob("*") if p.is_file()]
