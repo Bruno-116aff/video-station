@@ -7,7 +7,9 @@ import unittest
 import wave
 from pathlib import Path
 
-from montage import candidates, check_verdict, find_beats, measure, stretch
+import motion
+from montage import (beat_counts, candidates, check_ranking, check_verdict, find_beats, measure,
+                     shot_moment, stretch)
 from station import StationError, probe
 from test_station import run_script, temp_folder, video
 
@@ -82,6 +84,47 @@ class PickTest(unittest.TestCase):
                 check_verdict({**good, **change})
 
 
+class RulesTest(unittest.TestCase):
+    def test_camera_direction(self):
+        base = temp_folder(self)
+        video(base / "wide.mp4", "mandelbrot=s=1200x400:r=1,trim=end_frame=1,loop=90:1,"
+              "setpts=N/30/TB,fps=30,crop=400:400:x='if(lt(t,1.5),200,200+120*(t-1.5))':y=0")
+        rows = motion.track(base / "wide.mp4")
+        self.assertAlmostEqual(rows["x"][5], 0, delta=0.02)
+        # Окно едет вправо на 120 из 400 точек за секунду, значит вид уходит влево.
+        self.assertAlmostEqual(rows["x"][-5], -0.3, delta=0.05)
+        self.assertAlmostEqual(rows["y"][-5], 0, delta=0.03)
+        # Ровный отрезок не захватывает рывок на 1,5 с.
+        start = motion.calm_start(rows, 0, 2.6, 1)
+        self.assertTrue(start <= 0.5 or start >= 1.4, start)
+
+    def test_light_steps_get_smaller(self):
+        pair = [{"y": 100, "u": 128, "v": 128}] * 2
+        dark = [{"y": 50, "u": 128, "v": 128}] * 2
+        same, _ = motion.match_light([pair, pair])
+        self.assertEqual(same, {"gamma": 1.0, "u": 0, "v": 0})
+        bright, lifted = motion.match_light([pair, dark])
+        self.assertLess(bright["gamma"], 1)
+        self.assertGreater(lifted["gamma"], 1)
+
+    def test_whole_bars(self):
+        self.assertEqual(list(beat_counts(4, 0.6)), [8, 4])
+        self.assertEqual(list(beat_counts(4, 0.5)), [8, 4])
+        self.assertEqual(list(beat_counts(1, 0.6)), [4, 2])
+
+    def test_order_by_time_in_name(self):
+        early = {"shot": "2026-12-25", "path": "a/dji_fly_20261225_163730_102_1_video.mp4"}
+        late = {"shot": "2026-12-25", "path": "a/dji_fly_20261225_164154_001_1_video.mp4"}
+        self.assertLess(shot_moment(early), shot_moment(late))
+
+    def test_ranking_must_name_everything_once(self):
+        shot = {"n": 1, "scene": "поле", "take": True, "why": ""}
+        self.assertEqual(len(check_ranking({"shots": [shot, {**shot, "n": 2}]}, 2)), 2)
+        for shots in ([shot], [shot, shot], [shot, {**shot, "n": 3}]):
+            with self.assertRaises(StationError):
+                check_ranking({"shots": shots}, 2)
+
+
 class MontageTest(unittest.TestCase):
     def setUp(self):
         self.base = temp_folder(self)
@@ -136,6 +179,23 @@ class MontageTest(unittest.TestCase):
         brief = (self.folder / "brief.md").read_text("utf-8")
         self.assertIn("| авто |", brief)
         self.assertNotIn("| автор |", brief)
+
+    def test_plan_mix_and_check(self):
+        self.write([], marks="DJI_0001, 0:03-0:06, раз\nHDZ_0002, 0:01-0:04, два\n")
+        self.run_it(MONTAGE, "look", "Мой ролик")
+        self.run_it(MONTAGE, "plan", "Мой ролик", "--pace", 2)
+        self.assertTrue((self.folder / "cut-1.json").exists())
+        data = json.loads((self.folder / "cut.json").read_text("utf-8"))
+        self.assertEqual([cut["beats"] for cut in data["cuts"]], [4, 4])
+        data["cuts"][1]["mix"] = 0.4
+        self.write(data["cuts"], snap=True)
+        out = self.run_it(MONTAGE, "draft", "Мой ролик")
+        self.assertIn("растворение", out)
+        self.assertTrue((self.folder / "joints-1.jpg").exists())
+        self.assertAlmostEqual(probe(self.folder / "draft-1.mp4")["duration"], 4.25, delta=0.3)
+        data["cuts"][1].update(mix=0.4, speed=[1, 2])
+        self.write(data["cuts"])
+        self.assertIn("mix", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
 
     def test_mistakes_are_explained(self):
         self.write([{"clip": "DJI_0001", "in": 1, "out": 99}])

@@ -395,8 +395,9 @@ def cmd_frames(db, args):
 
 
 def ask_codex(codex, folder, image, prompt, schema):
-    """Отправляет картинку в Codex и возвращает ответ по схеме. Можно вызывать параллельно."""
-    stem = Path(image).stem
+    """Отправляет картинки в Codex и возвращает ответ по схеме. Можно вызывать параллельно."""
+    images = [image] if isinstance(image, (str, Path)) else image
+    stem = Path(images[0]).stem
     answer = folder / f"answer-{stem}.json"
     form = folder / f"schema-{stem}.json"
     form.write_text(json.dumps(schema), encoding="utf-8")
@@ -404,7 +405,7 @@ def ask_codex(codex, folder, image, prompt, schema):
         result = subprocess.run(
             [codex, "exec", "--model", MODEL, "--sandbox", "read-only", "--ephemeral",
              "--skip-git-repo-check", "--output-schema", form.name, "-o", answer.name,
-             "--image", image, "-"],
+             *(part for name in images for part in ("--image", name)), "-"],
             input=prompt, cwd=folder, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=300)
         if result.returncode or not answer.exists():
