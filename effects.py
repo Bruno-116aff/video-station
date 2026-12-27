@@ -27,7 +27,7 @@ RAMP_SPAN = 0.8  # секунд съёмки (при скорости 1) ухо�
 RAMP_SAVED = RAMP_SPAN * (1 - (1 + 1 / RAMP_FAST) / 2)  # на столько короче становится план
 
 RATE = 44100
-FONTS = ("segoeuil.ttf", "segoeui.ttf", "arial.ttf")
+FONTS = ("seguisb.ttf", "segoeui.ttf", "arial.ttf")
 
 
 def average(stages):
@@ -153,7 +153,7 @@ LOOKS = {
 def find_font():
     folder = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     options = [folder / name for name in FONTS]
-    options += sorted(Path("/usr/share/fonts").rglob("Inter-Light.otf"))
+    options += sorted(Path("/usr/share/fonts").rglob("Inter-SemiBold.otf"))
     options += sorted(Path("/usr/share/fonts").rglob("DejaVuSans.ttf"))
     font = next((path for path in options if path.is_file()), None)
     if not font:
@@ -162,15 +162,16 @@ def find_font():
 
 
 def title_filter(title, size, work, name):
-    """Титр по центру с плавным появлением. Текст и шрифт кладёт в рабочую папку work."""
+    """Титр с плавным появлением, y это высота середины главной строки. Текст и шрифт кладёт в рабочую папку work."""
     (work / "font.ttf").write_bytes(find_font().read_bytes())
     start, end = title["from"], title["to"]
     soft = min(0.5, (end - start) / 3)
     alpha = f"min(1,min((t-{start})/{soft},({end}-t)/{soft}))"
     unit = min(size)
-    rows = [(title["text"], unit * 0.12, "h*0.44-th/2")]
+    middle = f"h*{title['y']}"
+    rows = [(title["text"], unit * 0.18, f"{middle}-th/2")]
     if title["sub"]:
-        rows.append((title["sub"], unit * 0.04, f"h*0.44+{round(unit * 0.1)}"))
+        rows.append((title["sub"], unit * 0.06, f"{middle}+{round(unit * 0.12)}"))
     steps = []
     for i, (text, height, y) in enumerate(rows):
         file = f"{name}-title-{i}.txt"

@@ -572,7 +572,8 @@ def read_title(data, duration):
         raise StationError("cut.json: у title должен быть text")
     start = number_in(title, "from", 0.3, 0, duration)
     return {"text": str(title["text"]), "sub": str(title.get("sub", "")), "from": start,
-            "to": number_in(title, "to", min(duration, start + 3), start + 0.5, duration)}
+            "to": number_in(title, "to", min(duration, start + 3), start + 0.5, duration),
+            "y": number_in(title, "y", 0.18, 0.05, 0.9)}
 
 
 def load_plan(db, folder):
