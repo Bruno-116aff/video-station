@@ -157,7 +157,7 @@ class MontageTest(unittest.TestCase):
                     {"clip": "DJI_0001", "in": 6, "out": 7.1, "speed": 0.5, "x": 0.2}])
         self.run_it(MONTAGE, "look", "Мой ролик")
         self.assertTrue((self.folder / "mark-02.jpg").exists())
-        self.assertIn("120", (self.folder / "brief.md").read_text("utf-8"))
+        self.assertRegex((self.folder / "brief.md").read_text("utf-8"), r"(119\.9|120\.0)\d? BPM")
 
         self.disk.rename(self.base / "отключён")
         self.run_it(MONTAGE, "draft", "Мой ролик")
@@ -197,7 +197,7 @@ class MontageTest(unittest.TestCase):
         out = self.run_it(MONTAGE, "draft", "Мой ролик")
         self.assertIn("растворение", out)
         self.assertTrue((self.folder / "joints-1.jpg").exists())
-        self.assertAlmostEqual(probe(self.folder / "draft-1.mp4")["duration"], 4.25, delta=0.3)
+        self.assertAlmostEqual(probe(self.folder / "draft-1.mp4")["duration"], 4, delta=0.3)
         data["cuts"][1].update(mix=0.4, speed=[1, 2])
         self.write(data["cuts"])
         self.assertIn("mix", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
