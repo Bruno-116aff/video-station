@@ -28,7 +28,9 @@ from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
+import effects
 import motion
+from effects import needed, shown, stretch
 from station import (GRID, HOME, StationError, ask_codex, connect, find_tool, library, need_tool,
                      safe_name)
 
@@ -555,10 +557,22 @@ def read_speed(cut):
     return tuple(number_in({"speed": value}, "speed", 1, 0.1, 10) for value in pair)
 
 
-def stretch(speed):
-    """Во сколько раз фрагмент длиннее в ролике, чем в исходнике."""
-    a, b = speed
-    return 1 / a if abs(a - b) < 1e-6 else math.log(b / a) / (b - a)
+def read_choice(cut, key, options, number):
+    value = cut.get(key)
+    if value is not None and value not in options:
+        raise StationError(f"cut.json, склейка {number}: {key} это {', '.join(options)}")
+    return value
+
+
+def read_title(data, duration):
+    title = data.get("title")
+    if not title:
+        return None
+    if not isinstance(title, dict) or not str(title.get("text", "")).strip():
+        raise StationError("cut.json: у title должен быть text")
+    start = number_in(title, "from", 0.3, 0, duration)
+    return {"text": str(title["text"]), "sub": str(title.get("sub", "")), "from": start,
+            "to": number_in(title, "to", min(duration, start + 3), start + 0.5, duration)}
 
 
 def load_plan(db, folder):
@@ -576,7 +590,10 @@ def load_plan(db, folder):
     plan = {"fps": fps, "music_start": number_in(data, "music_start", 0, 0, 3600),
             "fade_in": number_in(data, "fade_in", 0, 0, 10),
             "fade_out": number_in(data, "fade_out", 1, 0, 10),
-            "match": bool(data.get("match", True)), "cuts": []}
+            "match": bool(data.get("match", True)), "sounds": bool(data.get("sounds", True)),
+            "look": data.get("look", "film"), "lift": None, "cuts": []}
+    if plan["look"] not in effects.LOOKS:
+        raise StationError(f"cut.json: look это {', '.join(effects.LOOKS)}")
 
     grid = None
     if data.get("snap", True):
@@ -587,6 +604,8 @@ def load_plan(db, folder):
             period = 60 / number_in(beats, "bpm", None, 40, 240)
             offset = (number_in(beats, "first", 0, 0, 3600) - plan["music_start"]) % period
             grid = (period, offset)
+            if "lift" in beats:
+                plan["lift"] = beats["lift"] - plan["music_start"]
 
     position, frame = 0.0, 0
     for number, cut in enumerate(data["cuts"], 1):
@@ -595,10 +614,14 @@ def load_plan(db, folder):
         clip = find_clip(db, cut["clip"])
         start = number_in(cut, "in", None, 0, clip["duration"])
         speed = read_speed(cut)
+        ramp = read_choice(cut, "ramp", ("in", "out", "both"), number)
+        via = read_choice(cut, "via", effects.VIAS, number)
+        if ramp and speed[0] != speed[1]:
+            raise StationError(f"cut.json, склейка {number}: ramp не сочетается с парой speed")
         if "beats" in cut:
             if not grid:
                 raise StationError(f"cut.json, склейка {number}: beats работает только с музыкой")
-            end = start + number_in(cut, "beats", None, 1, 64) * grid[0] / stretch(speed)
+            end = start + needed(number_in(cut, "beats", None, 1, 64) * grid[0], speed, ramp)
             if end > clip["duration"] + 0.05:
                 raise StationError(f"cut.json, склейка {number}: в клипе не хватает длины на beats")
             end = min(end, clip["duration"])
@@ -606,7 +629,9 @@ def load_plan(db, folder):
             end = number_in(cut, "out", None, 0, clip["duration"])
         if end - start < 0.05:
             raise StationError(f"cut.json, склейка {number}: out должно быть больше in")
-        finish = position + (end - start) * stretch(speed)
+        if (end - start) / speed[0] < effects.RAMPS[ramp] * effects.RAMP_SPAN:
+            raise StationError(f"cut.json, склейка {number}: план короток для ramp")
+        finish = position + shown(end - start, speed, ramp)
         if grid:
             period, offset = grid
             beat = (finish - offset) / period
@@ -615,10 +640,10 @@ def load_plan(db, folder):
             snapped = offset + beat * period
             if snapped - position < period / 2:
                 snapped += period
-            new_end = start + (snapped - position) / stretch(speed)
+            new_end = start + needed(snapped - position, speed, ramp)
             if new_end > clip["duration"]:
                 snapped -= period
-                new_end = start + (snapped - position) / stretch(speed)
+                new_end = start + needed(snapped - position, speed, ramp)
             # Если до бита не хватает исходника, оставляем склейку где была.
             if snapped > position + 0.05 and new_end <= clip["duration"]:
                 finish, end = snapped, new_end
@@ -626,7 +651,8 @@ def load_plan(db, folder):
         if last <= frame:
             raise StationError(f"cut.json, склейка {number}: короче одного кадра")
         plan["cuts"].append({
-            "clip": clip, "start": start, "end": end, "speed": speed, "frames": last - frame,
+            "clip": clip, "start": start, "end": end, "speed": speed, "ramp": ramp, "via": via,
+            "frames": last - frame,
             "at": position, "mix": round(number_in(cut, "mix", 0, 0, 2) * fps),
             "scene": str(cut.get("scene", "")), "x": number_in(cut, "x", 0.5, 0, 1), "fit": cut.get("fit"),
             "contrast": number_in(cut, "contrast", 1, 0.5, 2),
@@ -637,18 +663,27 @@ def load_plan(db, folder):
     add_mixes(plan)
     plan["frames"] = frame
     plan["duration"] = float(frame / fps)
+    plan["title"] = read_title(data, plan["duration"])
     return plan
 
 
 def add_mixes(plan):
     """Ставит середину растворения на бит и проверяет, что исходника хватает на нахлёст."""
     fps = plan["fps"]
-    plan["cuts"][0]["mix"] = 0
+    plan["cuts"][0].update(mix=0, via=None)
+    half = effects.half_frames(fps)
+    for number, cut in enumerate(plan["cuts"], 1):
+        after = plan["cuts"][number]["via"] if number < len(plan["cuts"]) else None
+        if cut["via"] and cut["mix"]:
+            raise StationError(f"cut.json, склейка {number}: нужно что-то одно, via или mix")
+        if cut["frames"] <= half * (bool(cut["via"]) + bool(after)):
+            raise StationError(f"cut.json, склейка {number}: план короче своих переходов")
     for number, (one, two) in enumerate(zip(plan["cuts"], plan["cuts"][1:]), 2):
         if not two["mix"]:
             continue
-        if one["speed"][0] != one["speed"][1] or two["speed"][0] != two["speed"][1]:
-            raise StationError(f"cut.json, склейка {number}: mix не сочетается с переменной speed")
+        if (one["speed"][0] != one["speed"][1] or two["speed"][0] != two["speed"][1]
+                or one["ramp"] in ("out", "both") or two["ramp"] in ("in", "both")):
+            raise StationError(f"cut.json, склейка {number}: mix не сочетается с переменной скоростью")
         early = two["mix"] // 2
         spare = (one["clip"]["duration"] - one["end"]) / one["speed"][0] * fps + early
         if spare < two["mix"] or two["start"] < early / fps * two["speed"][0]:
@@ -674,15 +709,15 @@ def match_cuts(plan, sources):
 
 def picture(cut, plan, size, lut):
     """Фильтры одного плана: скорость, кадрирование и цвет."""
-    length = cut["end"] - cut["start"]
-    a, b = cut["speed"]
-    if abs(a - b) < 1e-6:
-        time = f"T/{a}"
+    fps = plan["fps"]
+    chain = [f"setpts=PTS-STARTPTS,setpts='("
+             f"{effects.timing(cut['end'] - cut['start'], cut['speed'], cut['ramp'])})/TB'"]
+    if cut["ramp"] or max(cut["speed"]) > 1:
+        # Быстрый полёт складываем из соседних кадров, иначе он дрожит.
+        chain.append(f"fps={fps}*4:start_time=0,{effects.average(2)},setpts=N/({fps}*TB)")
     else:
-        rate = (b - a) / length
-        time = f"log(({a}+({rate})*T)/{a})/({rate})"
-    chain = [f"setpts=PTS-STARTPTS,setpts='({time})/TB',fps={plan['fps']},"
-             f"tpad=stop_mode=clone:stop_duration=1", frame_filter(cut, *size)]
+        chain.append(f"fps={fps}")
+    chain += ["tpad=stop_mode=clone:stop_duration=1", frame_filter(cut, *size)]
     fix = cut.get("match")
     if fix:
         chain.append(f"eq=gamma={fix['gamma']},lutyuv=u=val+{fix['u']}:v=val+{fix['v']}")
@@ -736,29 +771,20 @@ def render(folder, plan, sources, size, quality, target):
                           f"[0:v]{chain[0]},setsar=1,format=yuv420p,settb=1/90000[new];"
                           f"[old][new]xfade=transition=fade:duration={mix:.5f}:offset=0")
                 chain = []
-            if number == 1 and plan["fade_in"]:
-                chain.append(f"fade=t=in:d={plan['fade_in']}")
-            if number == len(plan["cuts"]) and plan["fade_out"]:
-                shown = float(cut["frames"] / plan["fps"])
-                fade = min(plan["fade_out"], shown)
-                chain.append(f"fade=t=out:st={shown - fade}:d={fade}")
+            following = plan["cuts"][number] if number < len(plan["cuts"]) else None
+            carried = effects.edges(cut, following, size, plan["fps"])
+            if carried:
+                chain.append(carried)
             chain.append("setsar=1,format=yuv420p")
             steps = ",".join(([before] if before else []) + chain)
             run_ffmpeg([*inputs, "-an", "-filter_complex",
                         ("" if before else "[0:v]") + steps + "[v]", "-map", "[v]",
-                        "-frames:v", cut["frames"], *quality, "-r", plan["fps"],
-                        "-video_track_timescale", "90000", f"work/{number:03}.mp4"], cwd=folder)
+                        "-frames:v", cut["frames"], "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "12", "-r", plan["fps"], "-video_track_timescale", "90000",
+                        f"work/{number:03}.mp4"], cwd=folder)
         (work / "list.txt").write_text(
             "".join(f"file '{n:03}.mp4'\n" for n in range(1, len(plan["cuts"]) + 1)), "utf-8")
-        args = ["-f", "concat", "-i", "work/list.txt"]
-        music = music_file(folder)
-        if music:
-            fade = min(2.0, plan["duration"] / 4)
-            args += ["-ss", plan["music_start"], "-i", music.name, "-map", "0:v", "-map", "1:a:0",
-                     "-af", f"apad,atrim=0:{plan['duration']},"
-                     f"afade=t=out:st={plan['duration'] - fade}:d={fade}",
-                     "-c:a", "aac", "-b:a", "256k"]
-        run_ffmpeg([*args, "-c:v", "copy", "-movflags", "+faststart", "work/out.mp4"], cwd=folder)
+        finish(folder, plan, size, quality)
         part = target.with_name(f"part-{target.name}")
         try:
             shutil.copyfile(work / "out.mp4", part)
@@ -767,6 +793,47 @@ def render(folder, plan, sources, size, quality, target):
             part.unlink(missing_ok=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def finish(folder, plan, size, quality):
+    """Соединяет планы, кладёт общий цвет, титр, затемнения, музыку и звуки."""
+    work, duration = folder / "work", plan["duration"]
+    look = effects.LOOKS[plan["look"]]
+    steps = [look] if look else []
+    if plan["title"]:
+        steps.append(effects.title_filter(plan["title"], size, work, "main"))
+    if plan["fade_in"]:
+        steps.append(f"fade=t=in:d={plan['fade_in']}")
+    if plan["fade_out"]:
+        fade = min(plan["fade_out"], duration)
+        steps.append(f"fade=t=out:st={duration - fade}:d={fade}")
+    graph = f"[0:v]{','.join([*steps, 'format=yuv420p'])}[v]"
+    args = ["-f", "concat", "-i", "work/list.txt"]
+    at, joints = 0, []
+    for cut in plan["cuts"]:
+        if cut["via"]:
+            joints.append((float(at / plan["fps"]), cut["via"]))
+        at += cut["frames"]
+    music, sounds, voices = music_file(folder), plan["sounds"] and (joints or plan["lift"]), []
+    if music:
+        args += ["-ss", plan["music_start"], "-i", music.name]
+        fade = min(2.5, duration / 4)
+        graph += (f";[1:a:0]aresample={effects.RATE},aformat=channel_layouts=stereo,apad,"
+                  f"atrim=0:{duration},afade=t=in:d=0.15,afade=t=out:st={duration - fade}:d={fade}[m]")
+        voices.append("[m]")
+    if sounds:
+        effects.write_sounds(work / "sounds.wav", duration, joints, plan["lift"])
+        args += ["-i", "work/sounds.wav"]
+        graph += (f";[{2 if music else 1}:a:0]aformat=channel_layouts=stereo,"
+                  f"aecho=0.9:0.5:60|110:0.2|0.12,atrim=0:{duration}[s]")
+        voices.append("[s]")
+    out = []
+    if voices:
+        graph += (f";{''.join(voices)}amix=inputs={len(voices)}:normalize=0:duration=longest,"
+                  "alimiter=limit=0.89:level=false[a]")
+        out = ["-map", "[a]", "-c:a", "aac", "-b:a", "256k"]
+    run_ffmpeg([*args, "-filter_complex", graph, "-map", "[v]", *out, *quality, "-r", plan["fps"],
+                "-frames:v", plan["frames"], "-movflags", "+faststart", "work/out.mp4"], cwd=folder)
 
 
 def next_version(folder, stem, kind="mp4"):
@@ -781,9 +848,95 @@ def describe_plan(plan):
                    for n, cut in enumerate(plan["cuts"], 1))
 
 
+def choose_segments(rows, count):
+    """Лучшие фрагменты индекса: сначала по одному из клипа, потом вторые, другой крупности."""
+    tall = sum(row["height"] > row["width"] for row in rows) * 2 > len(rows)
+    rows = [row for row in rows if (row["height"] > row["width"]) == tall and row["blur"] < 0.1
+            and row["grade"] not in ("слабый", "брак") and not row["problems"]]
+    chosen = []
+    for limit in (1, 2):
+        for row in rows:
+            near = [old for old in chosen if old["hash"] == row["hash"]]
+            if (len(chosen) < count and len(near) < limit
+                    and all(old["size"] != row["size"] or abs(old["start"] - row["start"]) > 8
+                            for old in near)):
+                chosen.append(row)
+    return sorted(chosen, key=lambda row: (row["taken"] or row["shot"] or "", row["path"], row["start"]))
+
+
+def pick_via(one, two, last):
+    """Переход по движению камеры: рывок туда, куда и так едет картинка, иначе влёт."""
+    out, into = json.loads(one["motion_out"]), json.loads(two["motion_in"])
+    side = max((out[0], into[0]), key=abs)
+    if one["light"] != two["light"]:
+        return "in" if last != "in" else "out"
+    if abs(side) > 0.1 and out[0] * into[0] >= -0.002:
+        return "right" if side > 0 else "left"
+    return None
+
+
+def plan_from_index(db, args, beats):
+    """Динамичный монтаж по индексу: короткие планы, разгоны и переходы движением."""
+    import index  # index сам пользуется этим файлом
+
+    rows = choose_segments(index.find(db, args.index), args.shots or 12)
+    if len(rows) < 3:
+        raise StationError("В индексе мало подходящих фрагментов: измени слова или добавь видео")
+    period = 60 / beats["bpm"]
+    cuts, last = [], None
+    for number, row in enumerate(rows):
+        clip = find_clip(db, row["path"])
+        track = json.loads(db.execute("SELECT track FROM clips WHERE hash = ?",
+                                      (row["hash"],)).fetchone()["track"])
+        ends = number in (0, len(rows) - 1)
+        count = 4 if ends or row["grade"] == "сильный" else 2
+        low, high = max(0.3, row["start"] - 1), min(clip["duration"] - 0.3, row["end"] + 2)
+        # Почти неподвижный план оживляет ускорение вдвое, последний оставляем спокойным.
+        tries = [(count, 1), (2, 1)]
+        if row["speed"] < 0.12 and number < len(rows) - 1:
+            tries.insert(0, (count, 2))
+        for count, speed in tries:
+            start = motion.calm_start(track, low, high, count * period * speed + 0.1, row["start"])
+            if start is not None:
+                break
+        else:
+            continue
+        cut = {"clip": row["path"], "in": round(start, 2), "beats": count,
+               "scene": f"{row['subject']}, {row['light']}, {row['size']}"}
+        if speed != 1:
+            cut["speed"] = speed
+        # Прямые склейки чередуются с рывками: если рывок везде, он перестаёт работать.
+        via = pick_via(rows[number - 1], row, last) if cuts and not cuts[-1].get("via") else None
+        if via:
+            cut["via"] = last = via
+        cuts.append(cut)
+    return {"fps": 29.97, "fade_in": 0.2, "fade_out": 1.6, "cuts": cuts}
+
+
+def save_plan(db, folder, plan, beats):
+    if beats and "lift" in beats:
+        plan["music_start"] = lift_start(beats, [cut["beats"] for cut in plan["cuts"]])
+    path = folder / "cut.json"
+    if path.exists():
+        number = next_version(folder, "cut", "json")
+        os.replace(path, folder / f"cut-{number}.json")
+        print(f"Прежний список сохранён: cut-{number}.json")
+    path.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+    load_plan(db, folder)
+    print(f"Планов: {len(plan['cuts'])}. Список склеек: {path}")
+
+
 def cmd_plan(db, args):
     """Пишет cut.json по правилам из RULES.md. Claude потом правит, а не сочиняет с нуля."""
     folder = project_folder(args.project)
+    if args.index is not None:
+        music = music_file(folder)
+        beats = find_beats(music) if music else None
+        if not beats:
+            raise StationError("Для монтажа по индексу нужна музыка с ритмом: new ... --music")
+        (folder / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+        return save_plan(db, folder, plan_from_index(db, args, beats), beats)
+    shots = args.shots or 6
     marks = read_marks(db, folder)
     moments = [{**mark, "place": 0, "scene": f"отметка {n}"} for n, mark in enumerate(marks)]
     moments += sorted(({"place": 99, **m} for m in read_auto(db, folder, marks)),
@@ -818,7 +971,7 @@ def cmd_plan(db, args):
         for moment in moments:
             scene = moment.get("scene") or moment["clip"]["hash"]
             used = [shot["clip"]["hash"] if repeat else shot["scene"] for shot in chosen]
-            if (len(chosen) < args.shots and moment.get("take", True)
+            if (len(chosen) < shots and moment.get("take", True)
                     and (moment["clip"]["hash"] if repeat else scene) not in used):
                 add(moment, scene)
     if not chosen:
@@ -836,19 +989,10 @@ def cmd_plan(db, args):
             cut["mix"] = 0.5
         last_light = shot["light"]
         cuts.append(cut)
-    path = folder / "cut.json"
-    if path.exists():
-        number = next_version(folder, "cut", "json")
-        os.replace(path, folder / f"cut-{number}.json")
-        print(f"Прежний список сохранён: cut-{number}.json")
     rates = [clip["fps"] for clip in (shot["clip"] for shot in chosen) if clip["fps"]]
     rate = min(30, statistics.median(rates)) if rates else 30
     plan = {"fps": round(rate, 2), "fade_in": 0.3, "fade_out": 1.5, "cuts": cuts}
-    if beats and "lift" in beats:
-        plan["music_start"] = lift_start(beats, [cut["beats"] for cut in cuts])
-    path.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
-    load_plan(db, folder)
-    print(f"Планов: {len(cuts)}. Список склеек: {path}")
+    save_plan(db, folder, plan, beats)
 
 
 def shot_moment(clip):
@@ -883,6 +1027,10 @@ def direction(side):
     return "вид вниз" if side[1] > 0 else "вид вверх"
 
 
+def joint_name(cut):
+    return effects.VIA_NAMES[cut["via"]] if cut["via"] else "растворение" if cut["mix"] else "прямая склейка"
+
+
 def check_joints(plan, video, folder, version):
     """Проверяет готовый файл на каждом стыке: яркость, движение, повторы. Делает лист кадров."""
     fps = float(plan["fps"])
@@ -893,8 +1041,13 @@ def check_joints(plan, video, folder, version):
     parts, lines, warnings = [], [], 0
     for number, cut in enumerate(plan["cuts"], 1):
         # Замеряем чистую часть плана: без растворений и затемнений.
-        first = (edges[number - 1] + cut["mix"]) / fps + (plan["fade_in"] if number == 1 else 0)
-        last = edges[number] / fps - (plan["fade_out"] if number == len(plan["cuts"]) else 0)
+        half = effects.half_frames(fps)
+        final = number == len(plan["cuts"])
+        skip = max(cut["mix"], half if cut["via"] else 0, round(0.5 * fps) if cut["ramp"] in ("in", "both") else 0)
+        cover = 0 if final else max(half if plan["cuts"][number]["via"] else 0,
+                                    round(0.5 * fps) if cut["ramp"] in ("out", "both") else 0)
+        first = (edges[number - 1] + skip) / fps + (plan["fade_in"] if number == 1 else 0)
+        last = (edges[number] - cover) / fps - (plan["fade_out"] if final else 0)
         rows = motion.track(video, first, max(0.5, last - first))
         size = len(rows["x"])
         sides = [[statistics.fmean(rows[n][a:b] or [0]) for n in ("x", "y", "zoom")]
@@ -918,24 +1071,25 @@ def check_joints(plan, video, folder, version):
         a, b = old["sides"][1], parts[-1]["sides"][0]
         break_ = math.dist(a, b)
         notes = []
-        if abs(stops) > (0.9 if cut["mix"] else 0.6):
+        if abs(stops) > (0.9 if cut["mix"] or cut["via"] else 0.6):
             notes.append("скачок яркости")
-        if break_ > 0.2:
+        if break_ > 0.2 and not cut["via"]:  # рывок сам задаёт движение
             notes.append("движение обрывается")
         warnings += len(notes)
         lines.insert(-1, f"  стык {number - 1}-{number} на {edges[number - 1] / fps:.2f} с:"
                      f" яркость {stops:+.2f} ступени, разница движения {break_:.2f},"
-                     f" {'растворение' if cut['mix'] else 'прямая склейка'}"
+                     f" {joint_name(cut)}"
                      f"{': ВНИМАНИЕ, ' + ', '.join(notes) if notes else ''}")
     (folder / f"check-{version}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     shots = []
-    for number in range(1, len(plan["cuts"])):
-        mix = plan["cuts"][number]["mix"]
-        shots += [edges[number] - 2, edges[number] + mix + 1]
+    for number, cut in enumerate(plan["cuts"][1:], 1):
+        # Для перехода движением: до него, разгон, торможение, после него.
+        around = (-half - 1, -3, 2, half + 1) if cut["via"] else (-2, cut["mix"] + 1)
+        shots += [edges[number] + step for step in around]
     if shots:
         wanted = "+".join(f"eq(n,{n})" for n in shots)
         run_ffmpeg(["-i", video, "-vf", f"select='{wanted}',scale=320:320:force_original_aspect_ratio"
-                    f"=decrease,tile=6x{math.ceil(len(shots) / 6)}:padding=4", "-fps_mode", "vfr",
+                    f"=decrease,tile=8x{math.ceil(len(shots) / 8)}:padding=4", "-fps_mode", "vfr",
                     "-frames:v", "1", "-update", "1", "-q:v", "3", folder / f"joints-{version}.jpg"])
     print("\n".join(lines))
     print(f"Замечаний: {warnings}. Лист стыков (до и после): joints-{version}.jpg")
@@ -1025,7 +1179,9 @@ def main():
             p.add_argument("--count", type=int, default=20, help="сколько моментов оставить")
             p.add_argument("--no-gpt", action="store_true", help="отобрать только по движению")
         if name == "plan":
-            p.add_argument("--shots", type=int, default=6, help="сколько планов взять")
+            p.add_argument("--shots", type=int, help="сколько планов взять, обычно 6, по индексу 12")
+            p.add_argument("--index", nargs="*", metavar="слово",
+                           help="динамичный монтаж из индекса, слова сужают выбор")
             p.add_argument("--pace", type=float, default=4, help="примерная длина плана, секунд")
         if name in ("draft", "final"):
             p.add_argument("--vertical", action="store_true", help="9:16 для Shorts и Reels")

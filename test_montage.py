@@ -7,9 +7,10 @@ import unittest
 import wave
 from pathlib import Path
 
+import effects
 import motion
-from montage import (beat_counts, candidates, check_ranking, check_verdict, find_beats, lift_start,
-                     measure, shot_moment, stretch)
+from montage import (beat_counts, candidates, choose_segments, check_ranking, check_verdict, find_beats, lift_start,
+                     measure, pick_via, shot_moment, stretch)
 from station import StationError, probe
 from test_station import run_script, temp_folder, video
 
@@ -130,6 +131,46 @@ class RulesTest(unittest.TestCase):
                 check_ranking({"shots": shots}, 2)
 
 
+class EffectsTest(unittest.TestCase):
+    def test_ramp_time(self):
+        for ramp in (None, "in", "out", "both"):
+            for speed in (1, 2):
+                length = effects.needed(3.2, (speed, speed), ramp)
+                self.assertAlmostEqual(effects.shown(length, (speed, speed), ramp), 3.2)
+                code = effects.timing(length, (speed, speed), ramp).replace("if(", "when(")
+                names = {"when": lambda yes, a, b: a if yes else b, "lt": lambda a, b: a < b,
+                         "max": max}
+                times = [eval(code, names, {"T": length * i / 200}) for i in range(201)]
+                self.assertAlmostEqual(times[0], 0)
+                self.assertAlmostEqual(times[-1], 3.2)
+                self.assertEqual(times, sorted(times))
+
+    def test_via_follows_motion(self):
+        def row(x, light="ночь"):
+            return {"motion_in": f"[{x}, 0, 0]", "motion_out": f"[{x}, 0, 0]", "light": light}
+        self.assertEqual(pick_via(row(0.3), row(0.2), None), "right")
+        self.assertEqual(pick_via(row(-0.2), row(0), None), "left")
+        self.assertIsNone(pick_via(row(0.3), row(-0.3), None))
+        self.assertEqual(pick_via(row(0, "день"), row(0), None), "in")
+
+    def test_choice_skips_bad_and_repeats(self):
+        base = {"height": 16, "width": 9, "blur": 0, "grade": "сильный", "problems": "",
+                "size": "общий", "taken": "", "shot": "", "path": "a"}
+        rows = [{**base, "hash": "a", "start": 0}, {**base, "hash": "a", "start": 4},
+                {**base, "hash": "b", "start": 0, "blur": 0.5}, {**base, "hash": "c", "start": 1}]
+        self.assertEqual([r["hash"] for r in choose_segments(rows, 5)], ["a", "c"])
+
+    def test_sounds_stay_in_range(self):
+        path = temp_folder(self) / "s.wav"
+        effects.write_sounds(path, 3, [(1, "in")], 2)
+        with wave.open(str(path)) as sound:
+            self.assertEqual(sound.getnframes(), 3 * effects.RATE)
+            data = sound.readframes(sound.getnframes())
+        values = struct.unpack(f"<{len(data) // 2}h", data)
+        self.assertLess(max(map(abs, values)), 32000)
+        self.assertGreater(max(map(abs, values[40000:48000])), 1000)
+
+
 class MontageTest(unittest.TestCase):
     def setUp(self):
         self.base = temp_folder(self)
@@ -201,6 +242,19 @@ class MontageTest(unittest.TestCase):
         data["cuts"][1].update(mix=0.4, speed=[1, 2])
         self.write(data["cuts"])
         self.assertIn("mix", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
+
+    def test_carried_joints(self):
+        cuts = [{"clip": "DJI_0001", "in": 1, "beats": 4, "ramp": "out"}]
+        cuts += [{"clip": "DJI_0001", "in": 5, "beats": 4, "via": via} for via in ("left", "out")]
+        self.write(cuts, title={"text": "Озеро", "sub": "лето"})
+        self.run_it(MONTAGE, "look", "Мой ролик")
+        out = self.run_it(MONTAGE, "draft", "Мой ролик")
+        self.assertIn("рывок влево", out)
+        draft = probe(self.folder / "draft-1.mp4")
+        self.assertAlmostEqual(draft["duration"], 6.25, delta=0.1)
+        cuts[1]["mix"] = 0.4
+        self.write(cuts)
+        self.assertIn("via или mix", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
 
     def test_mistakes_are_explained(self):
         self.write([{"clip": "DJI_0001", "in": 1, "out": 99}])
