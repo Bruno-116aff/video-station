@@ -50,6 +50,7 @@ JUDGE_PROMPT = """На картинке 16 кадров одного отрез�
 сверху вниз, через {step:.2f} с. Реши, годится ли отрезок для красивого ролика.
 kind: что это. Трюк это флип или бочка: горизонт наклоняется и переворачивается от кадра к кадру,
 а картинка остаётся цельной. Полосы, снег, разрывы и пропажа сигнала это не трюк, а брак.
+Взлёт или посадка это только когда дрон у самой земли или площадки. Отлёт и подъём на высоте это пролёт.
 Если испорчены только несколько кадров, выбери чистую часть.
 score: от 1 до 10. 1-4 не брать, 5-6 обычный кадр, 7-8 хороший, 9-10 лучший в ролике.
 Снижай за темноту, пересвет, смаз, помехи, пустой кадр, землю вплотную, руки и пульт.
@@ -195,13 +196,17 @@ def find_beats(path):
             "confidence": round(scores[lag], 2)}
 
 
+def proxy_path(digest):
+    return PROXIES / f"{digest[:16]}-720.mp4"
+
+
 def make_proxy(root, clip):
     PROXIES.mkdir(exist_ok=True)
-    proxy = PROXIES / f"{clip['hash'][:16]}.mp4"
+    proxy = proxy_path(clip["hash"])
     if not proxy.exists():
         part = proxy.with_name(f"part-{proxy.name}")
         run_ffmpeg(["-hwaccel", "auto", "-i", root / clip["path"], "-an",
-                    "-vf", "scale=-2:720", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-vf", "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                     "-g", "30", "-pix_fmt", "yuv420p", part])
         os.replace(part, proxy)
     return proxy
@@ -262,7 +267,7 @@ def candidates(rows, duration, style):
             found.append({"start": round(start, 2), "local": round(score - spoiled, 3),
                           "end": round(min(duration, start + size / MOTION_RATE), 2)})
     found.sort(key=lambda item: -item["local"])
-    limit = max(1, min(4, round(duration / 20)))
+    limit = max(1, min(6, round(duration / 7)))
     chosen = []
     for item in found:
         if len(chosen) < limit and all(item["end"] <= other["start"] or other["end"] <= item["start"]
@@ -622,7 +627,7 @@ def cmd_draft(db, args):
     plan = load_plan(db, folder)
     sources = []
     for cut in plan["cuts"]:
-        proxy = PROXIES / f"{cut['clip']['hash'][:16]}.mp4"
+        proxy = proxy_path(cut["clip"]["hash"])
         sources.append(proxy if proxy.exists() else make_proxy(library(db), cut["clip"]))
     version = next_version(folder, "draft")
     target = folder / f"draft-{version}.mp4"
@@ -668,12 +673,12 @@ def cmd_clean(db, args):
     freed = 0
     files = list(folder.glob("draft-*.mp4"))
     marks = read_marks(db, folder)
-    used = {mark["clip"]["hash"][:16] for mark in marks + read_auto(db, folder, marks)}
+    used = {mark["clip"]["hash"] for mark in marks + read_auto(db, folder, marks)}
     if (folder / "picks.json").exists():
         picks = json.loads((folder / "picks.json").read_text(encoding="utf-8"))
-        used |= {item["clip"][:16] for item in picks}
+        used |= {item["clip"] for item in picks}
     files += (folder / "pick").glob("*.jpg")
-    files += [PROXIES / f"{name}.mp4" for name in used]
+    files += [proxy_path(digest) for digest in used]
     for file in files:
         if file.exists():
             freed += file.stat().st_size

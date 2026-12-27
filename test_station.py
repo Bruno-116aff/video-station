@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from station import PROJECT, find_tool
+from station import PROJECT, find_tool, probe
 
 SCRIPT = Path(__file__).with_name("station.py")
 
@@ -77,6 +77,13 @@ class StationTest(unittest.TestCase):
         folders = {p.name: p.parent.name for p in self.archived()}
         self.assertEqual(folders["DJI_0001.MP4"], "2026-12-20_синематик")
         self.assertTrue(folders["HDZ_0001.mov"].endswith("_акро_дата-импорта"))
+
+    def test_rotated_video_is_vertical(self):
+        turned = self.card / "DJI_0002.MP4"
+        subprocess.run([find_tool("ffmpeg"), "-v", "error", "-display_rotation", "90", "-i",
+                        str(self.card / "DJI_0001.MP4"), "-c", "copy", str(turned)], check=True)
+        info = probe(turned)
+        self.assertEqual((info["width"], info["height"]), (180, 320))
 
     def test_catalog_works_without_disk(self):
         self.station("import", self.card, "--name", "озеро")

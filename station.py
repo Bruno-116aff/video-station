@@ -157,7 +157,11 @@ def probe(path):
         raise StationError(f"Видео не читается: {path.name}") from None
     top, _, bottom = video.get("avg_frame_rate", "0/1").partition("/")
     fps = float(top) / float(bottom) if float(bottom or 0) else 0.0
-    return {"duration": duration, "width": video["width"], "height": video["height"],
+    width, height = video["width"], video["height"]
+    turn = next((d["rotation"] for d in video.get("side_data_list", []) if "rotation" in d), 0)
+    if round(abs(float(turn))) % 180 == 90:  # вертикальное видео с пометкой о повороте
+        width, height = height, width
+    return {"duration": duration, "width": width, "height": height,
             "fps": round(fps, 2), "codec": video["codec_name"],
             "created": data["format"].get("tags", {}).get("creation_time")}
 
@@ -325,6 +329,25 @@ def cmd_import(db, args):
     if files and not from_inbox:
         print("Все видео скопированы и сверены.")
     return 0
+
+
+def cmd_rescan(db, args):
+    """Заново читает размер кадра, длину и частоту у клипов в архиве."""
+    root = library(db)
+    changed = 0
+    for clip in db.execute("SELECT * FROM clips").fetchall():
+        try:
+            info = probe(root / clip["path"])
+        except StationError as error:
+            print(error)
+            continue
+        new = tuple(info[key] for key in ("duration", "width", "height", "fps", "codec"))
+        if new != tuple(clip[key] for key in ("duration", "width", "height", "fps", "codec")):
+            db.execute("UPDATE clips SET duration=?, width=?, height=?, fps=?, codec=?"
+                       " WHERE hash=?", (*new, clip["hash"]))
+            changed += 1
+    db.commit()
+    print(f"Исправлено клипов: {changed}")
 
 
 def find_peaks(raw, rate, size, count=5, gap=2.0):
@@ -511,6 +534,8 @@ def main():
     p.add_argument("--style", help="синематик или акро, без ключа угадывается по файлу")
     p.add_argument("--date", type=valid_date, help="дата съёмки, если в файле она неверная")
     p.set_defaults(run=cmd_import)
+    p = sub.add_parser("rescan", help="заново прочитать размеры и длину клипов")
+    p.set_defaults(run=cmd_rescan)
     p = sub.add_parser("frames", help="сделать листы кадров и найти резкое движение")
     p.set_defaults(run=cmd_frames)
     p = sub.add_parser("describe", help="описать клипы через GPT")

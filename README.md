@@ -11,6 +11,7 @@
 | `python station.py check` | проверяет программы, каталог и диск | нет |
 | `python station.py import F:\DCIM --name "озеро" --style синематик` | копирует видео с флешки и сверяет копии | да |
 | `python station.py import` | раскладывает всё из `00_Входящие` по датам и стилю | да |
+| `python station.py rescan` | заново читает размеры и длину клипов | да |
 | `python station.py frames` | делает листы кадров и ищет резкое движение | да |
 | `python station.py describe --limit 10` | описывает клипы через GPT | нет |
 | `python station.py search озеро закат` | ищет по каталогу | нет |
