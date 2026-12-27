@@ -4,6 +4,7 @@ import unittest
 from unittest import mock
 
 import index
+import montage
 import station
 from station import StationError, matches, shot_time, stems
 from test_station import SCRIPT, run_script, temp_folder, video
@@ -31,9 +32,21 @@ class SplitTest(unittest.TestCase):
             self.assertEqual(sum(last - first for first, last in parts), count)
 
     def test_move_words(self):
-        self.assertEqual(index.move_words((0, 0, 0.1)), "вперёд, средне")
-        self.assertEqual(index.move_words((-0.5, 0, 0)), "вправо, быстро")
-        self.assertEqual(index.move_words((0.005, 0, 0)), "почти на месте")
+        self.assertEqual(index.move_words((0, 0, 0.1), 0.1), "вперёд, средне")
+        self.assertEqual(index.move_words((-0.5, 0, 0), 0.5), "вправо, быстро")
+        self.assertEqual(index.move_words((0.005, 0, 0), 0.006), "почти на месте")
+        self.assertEqual(index.move_words((0.01, 0, 0), 0.33), "меняется, быстро")
+        self.assertEqual(index.move_words((0.1, 0, 0), 0.1, 0.1, 0.12), "влево, средне")
+        self.assertEqual(index.seen_from_above("вверх и назад, средне"), "вперёд и вверх, средне")
+
+    def test_orbit_is_seen_in_the_picture(self):
+        base = temp_folder(self)
+        half = ("mandelbrot=s=1200x400:r=1,trim=end_frame=1,loop=90:1,setpts=N/30/TB,fps=30,"
+                "crop=400:200:x='{}':y=100")
+        for name, near in (("orbit", "300-60*t"), ("pan", "100+60*t")):
+            video(base / f"{name}.mp4", f"{half.format('100+60*t')}[a];{half.format(near)}[b];[a][b]vstack")
+        moves = {name: index.measure_clip(base / f"{name}.mp4", 3)[1][0]["move"] for name in ("orbit", "pan")}
+        self.assertEqual(moves, {"orbit": "облёт, средне", "pan": "вправо, средне"})
 
 
 class WordsTest(unittest.TestCase):
@@ -71,6 +84,7 @@ class IndexTest(unittest.TestCase):
         (base / "disk").rename(base / "unplugged")
         for target, name, value in ((station, "HOME", self.home), (index, "PAGE", self.home / "library.html"),
                                     (index, "STRIPS", self.home / "segments"),
+                                    (montage, "PROXIES", self.home / "proxies"),
                                     (index, "find_tool", lambda name: name)):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -88,6 +102,7 @@ class IndexTest(unittest.TestCase):
 
         answer = {"shots": [shot(n + 1) for n in range(len(rows))]}
         answer["shots"][1].update(subject="</script>", grade="слабый", light="ночь")
+        answer["shots"][2].update(problems=["смаз"])
         with mock.patch.object(index, "ask_codex", side_effect=StationError("лимит")):
             self.assertEqual(index.update(self.db), 1)
         with mock.patch.object(index, "ask_codex", return_value=answer) as ask:
@@ -96,11 +111,13 @@ class IndexTest(unittest.TestCase):
             self.assertEqual(ask.call_count, 1)
         self.assertEqual(len(index.find(self.db, ["закаты", "башня"])), len(rows) - 1)
         self.assertEqual([row["id"] for row in index.find(self.db, ["ночью"])], [rows[1]["id"]])
-        self.assertEqual(index.segments(self.db)[-1]["grade"], "слабый")
+        self.assertEqual([row["grade"] for row in index.segments(self.db)][-2:], ["обычный", "слабый"])
         clip = self.db.execute("SELECT * FROM clips").fetchone()
         self.assertIn("дом с башней", clip["description"])
         page = (self.home / "library.html").read_text("utf-8")
         self.assertEqual(page.count("</script>"), 1)
+        self.assertEqual(index.update(self.db, use_gpt=False, again=True), 0)
+        self.assertEqual([row["id"] for row in index.segments(self.db)], [row["id"] for row in rows])
 
 
 if __name__ == "__main__":

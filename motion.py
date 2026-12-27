@@ -62,14 +62,14 @@ def shift(one, two):
 
 
 def strip_shift(before, after):
-    """Сдвиг кадра по нескольким полосам: общий и разница между краями (наезд или отъезд)."""
+    """Сдвиг кадра по полосам: общий, разница между краями (наезд или отъезд), первая и вторая половины."""
     whole, spread = [], []
     half = (LONG - 2) // 2
     for one, two in zip(before, after):
         whole.append(shift(one, two))
         first, last = shift(one[:half], two[:half]), shift(one[half:], two[half:])
         spread.append((last[0] - first[0], min(first[1], last[1])))
-    return [weighted_median(items) for items in (whole, spread)]
+    return [weighted_median(items) for items in (whole, spread, whole[:STRIPS // 2], whole[STRIPS // 2:])]
 
 
 def weighted_median(items):
@@ -88,20 +88,25 @@ def smooth(values, reach=2):
 
 
 def track(path, start=0, length=None):
-    """Скорость камеры по времени: вбок, вверх-вниз, наезд. Плюс значит вид уходит вправо и вниз."""
+    """Скорость камеры по времени: вбок, вверх-вниз, наезд. Плюс значит вид уходит вправо и вниз.
+
+    far и near: движение вбок отдельно в верхней и нижней половине кадра, вдали и вблизи.
+    """
     lines = {}
     for name, size in (("x", f"{LONG}:{STRIPS}"), ("y", f"{STRIPS}:{LONG}")):
         frames = read_frames(path, start, length, f"fps={RATE},scale={size}:flags=area",
                              LONG * STRIPS * 2, "gray16le")
         lines[name] = [edges(raw, name == "x") for raw in frames]
     pace = RATE / LAG / LONG
-    rows = {"x": [], "y": [], "zoom": []}
+    rows = {"x": [], "y": [], "zoom": [], "far": [], "near": []}
     for i in range(min(map(len, lines.values())) - LAG):
-        x, wide = strip_shift(lines["x"][i], lines["x"][i + LAG])
-        y, high = strip_shift(lines["y"][i], lines["y"][i + LAG])
+        x, wide, far, near = strip_shift(lines["x"][i], lines["x"][i + LAG])
+        y, high, _, _ = strip_shift(lines["y"][i], lines["y"][i + LAG])
         rows["x"].append(x * pace)
         rows["y"].append(y * pace)
         rows["zoom"].append((wide + high) / 2 * pace)
+        rows["far"].append(far * pace)
+        rows["near"].append(near * pace)
     return {name: smooth(values) for name, values in rows.items()}
 
 

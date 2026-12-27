@@ -381,7 +381,7 @@ def matches(text, wanted):
 
 def cmd_index(db, args):
     import index  # здесь, потому что index сам пользуется этим модулем
-    return index.update(db, not args.no_gpt)
+    return index.update(db, not args.no_gpt, getattr(args, "again", False))
 
 
 def cmd_search(db, args):
@@ -448,6 +448,7 @@ def main():
     p.set_defaults(run=cmd_rescan)
     p = sub.add_parser("index", help="разобрать на фрагменты и описать то, что ещё не разобрано")
     p.add_argument("--no-gpt", action="store_true", help="только замеры на ПК, без описаний")
+    p.add_argument("--again", action="store_true", help="стереть индекс и собрать заново, GPT тратится ещё раз")
     p.set_defaults(run=cmd_index)
     p = sub.add_parser("search", help="найти фрагменты по словам")
     p.add_argument("words", nargs="+")
