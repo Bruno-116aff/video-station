@@ -197,7 +197,7 @@ class MontageTest(unittest.TestCase):
         out = self.run_it(MONTAGE, "draft", "Мой ролик")
         self.assertIn("растворение", out)
         self.assertTrue((self.folder / "joints-1.jpg").exists())
-        self.assertAlmostEqual(probe(self.folder / "draft-1.mp4")["duration"], 4, delta=0.3)
+        self.assertAlmostEqual(probe(self.folder / "draft-1.mp4")["duration"], 4.25, delta=0.1)
         data["cuts"][1].update(mix=0.4, speed=[1, 2])
         self.write(data["cuts"])
         self.assertIn("mix", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
