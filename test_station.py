@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from station import find_tool
+
 SCRIPT = Path(__file__).with_name("station.py")
 
 
@@ -18,7 +20,7 @@ class StationTest(unittest.TestCase):
         self.disk.mkdir()
         self.card.mkdir()
         subprocess.run(
-            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3",
+            [find_tool("ffmpeg") or "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3",
              "-metadata", "creation_time=2026-12-20T10:00:00Z", str(self.card / "DJI_0001.MP4")],
             check=True)
         self.station("init", self.disk)

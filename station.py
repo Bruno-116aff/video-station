@@ -11,7 +11,8 @@
   python station.py search озеро закат
   python station.py backup
 
-Каталог и листы кадров лежат на ПК, в папке data рядом со скриптом. Поэтому поиск, оценки
+Всё своё станция держит рядом со скриптом: каталог и листы кадров в data, портативные
+программы (например, ffmpeg) в tools. Поэтому поиск, оценки
 и описания работают и с отключённым внешним диском.
 Скрипт никогда не удаляет файлы с флешки и телефона.
 """
@@ -28,7 +29,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-HOME = Path(os.environ.get("VIDEOSTATION_HOME", Path(__file__).resolve().parent / "data"))
+PROJECT = Path(__file__).resolve().parent
+TOOLS = PROJECT / "tools"
+HOME = Path(os.environ.get("VIDEOSTATION_HOME", PROJECT / "data"))
 SHEETS = HOME / "sheets"
 FOLDERS = ["00_Входящие", "01_Архив", "02_Проекты", "03_Готовое",
            "04_Музыка_и_LUT", "05_Копия_каталога"]
@@ -62,6 +65,20 @@ problems: заметные дефекты (помехи, пересвет, те�
 
 class StationError(Exception):
     pass
+
+
+def find_tool(name):
+    """Ищет программу сначала в папке tools, потом в системе."""
+    file = name + (".exe" if os.name == "nt" else "")
+    local = sorted(p for p in TOOLS.rglob(file) if p.is_file())
+    return str(local[0]) if local else shutil.which(name)
+
+
+def need_tool(name):
+    path = find_tool(name)
+    if not path:
+        raise StationError(f"Не найден {name}. Положи его в {TOOLS}")
+    return path
 
 
 def connect():
@@ -121,7 +138,7 @@ def copy_verified(source, target):
 
 def probe(path):
     result = subprocess.run(
-        ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+        [need_tool("ffprobe"), "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
          str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     try:
         data = json.loads(result.stdout)
@@ -187,7 +204,7 @@ def cmd_init(db, args):
 def cmd_check(db, args):
     problems = 0
     for tool, why in (("ffmpeg", "листы кадров"), ("ffprobe", "импорт"), ("codex", "описания")):
-        path = shutil.which(tool)
+        path = find_tool(tool)
         problems += not path
         print(f"{tool}: {path or f'не найден, без него не работают {why}'}")
     total, described = db.execute("SELECT count(*), count(description) FROM clips").fetchone()
@@ -214,6 +231,7 @@ def cmd_import(db, args):
     if not from_inbox and (source == root or root in source.parents or source in root.parents):
         raise StationError("Источник не может быть самой библиотекой или её диском")
 
+    need_tool("ffprobe")
     files = videos_in(source)
     if not from_inbox:
         need = sum(f.stat().st_size for f in files)
@@ -290,6 +308,7 @@ def find_peaks(raw, rate, size, count=5, gap=2.0):
 
 def cmd_frames(db, args):
     root = library(db)
+    need_tool("ffmpeg")
     clips = db.execute("SELECT * FROM clips WHERE sheet = 0 ORDER BY shot, path").fetchall()
     failed = 0
     for number, clip in enumerate(clips, 1):
@@ -301,7 +320,7 @@ def cmd_frames(db, args):
                  f"[b]fps=5,scale=48:27,format=gray[motion]")
         sheet = SHEETS / f"{clip['hash'][:16]}.jpg"
         result = subprocess.run(
-            ["ffmpeg", "-v", "error", "-y", "-hwaccel", "auto", "-i", str(root / clip["path"]),
+            [need_tool("ffmpeg"), "-v", "error", "-y", "-hwaccel", "auto", "-i", str(root / clip["path"]),
              "-filter_complex", graph,
              "-map", "[sheet]", "-frames:v", "1", "-update", "1", "-q:v", "3", str(sheet),
              "-map", "[motion]", "-f", "rawvideo", "pipe:1"], capture_output=True)
@@ -351,9 +370,7 @@ def check_answer(data):
 
 
 def cmd_describe(db, args):
-    codex = shutil.which("codex")
-    if not codex:
-        raise StationError("Codex не установлен")
+    codex = need_tool("codex")
     (SHEETS / "schema.json").write_text(json.dumps(SCHEMA), encoding="utf-8")
     clips = db.execute("SELECT * FROM clips WHERE sheet = 1 AND description IS NULL"
                        " ORDER BY shot, path LIMIT ?", (args.limit,)).fetchall()
