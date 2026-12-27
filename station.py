@@ -5,7 +5,7 @@
   python station.py init E:\\video-station-damp
   python station.py check
   python station.py import F:\\DCIM --name "озеро" --style синематик
-  python station.py import --name "двор" --style акро --date 2026-12-27
+  python station.py import
   python station.py frames
   python station.py describe --limit 10
   python station.py search озеро закат
@@ -99,8 +99,10 @@ def connect():
             hash TEXT PRIMARY KEY, path TEXT NOT NULL, shot TEXT, style TEXT, name TEXT,
             size INTEGER, duration REAL, width INTEGER, height INTEGER, fps REAL, codec TEXT,
             sheet INTEGER DEFAULT 0, peaks TEXT, description TEXT, tags TEXT, place TEXT,
-            light TEXT, problems TEXT, described_by TEXT, rating INTEGER);
+            light TEXT, problems TEXT, described_by TEXT, rating INTEGER, batch TEXT);
     """)
+    if "batch" not in {row["name"] for row in db.execute("PRAGMA table_info(clips)")}:
+        db.execute("ALTER TABLE clips ADD COLUMN batch TEXT")
     return db
 
 
@@ -176,7 +178,19 @@ def shot_date(path, created, forced):
     for date in dates:
         if dt.date(2015, 1, 1) < date <= today:
             return date.isoformat()
-    raise StationError(f"У {path.name} неверная дата. Повтори с --date ГГГГ-ММ-ДД")
+    return None
+
+
+def guess_style(name, info, size):
+    """Угадывает стиль по камере: Mini 3 Pro, телефон или запись с очков."""
+    if name.upper().startswith("DJI"):
+        return "синематик"
+    if re.match(r"(VID_)?20\d{6}_\d{6}", name):
+        return "телефон"
+    bitrate = size * 8 / max(info["duration"], 0.1)
+    if bitrate < 12e6 and min(info["width"], info["height"]) <= 1080:
+        return "акро"
+    return None
 
 
 def free_name(folder, name, digest):
@@ -244,6 +258,7 @@ def cmd_import(db, args):
         need = sum(f.stat().st_size for f in files)
         if need > shutil.disk_usage(root).free:
             raise StationError("На внешнем диске не хватает места")
+    batch = dt.datetime.now().isoformat(timespec="seconds")
     added = repeated = 0
     failed = []
     for number, file in enumerate(files, 1):
@@ -251,7 +266,11 @@ def cmd_import(db, args):
         working = file
         try:
             if from_inbox:
+                before = file.stat()
                 digest = file_hash(file)
+                after = file.stat()
+                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise StationError("файл ещё копируется, повтори позже")
             else:
                 working = inbox / f"import-{os.getpid()}-{number}{file.suffix.lower()}"
                 digest = copy_verified(file, working)
@@ -263,21 +282,29 @@ def cmd_import(db, args):
                     working.unlink()
                 continue
             info = probe(working)
+            size = working.stat().st_size
+            style = args.style or guess_style(file.name, info, size)
             date = shot_date(file, info["created"], args.date)
-            parts = [date, safe_name(args.name)] + ([safe_name(args.style)] if args.style else [])
-            folder = root / ARCHIVE / date[:4] / "_".join(parts)
+            parts = [args.name, style]
+            if not date:
+                date = dt.date.today().isoformat()
+                parts.append("дата-импорта")
+                print("    дата в файле неверная, ставлю сегодняшнюю")
+            folder = root / ARCHIVE / date[:4] / "_".join(
+                [date, *(safe_name(part) for part in parts if part)])
             folder.mkdir(parents=True, exist_ok=True)
             target = free_name(folder, file.name, digest)
             os.replace(working, target)
             relative = target.relative_to(root).as_posix()
             if known:
-                db.execute("UPDATE clips SET path = ? WHERE hash = ?", (relative, digest))
+                db.execute("UPDATE clips SET path = ?, batch = ? WHERE hash = ?",
+                           (relative, batch, digest))
             else:
                 db.execute(
                     "INSERT INTO clips (hash, path, shot, style, name, size, duration, width,"
-                    " height, fps, codec) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (digest, relative, date, args.style, args.name, target.stat().st_size,
-                     info["duration"], info["width"], info["height"], info["fps"], info["codec"]))
+                    " height, fps, codec, batch) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (digest, relative, date, style, args.name, size, info["duration"],
+                     info["width"], info["height"], info["fps"], info["codec"], batch))
             db.commit()
             added += 1
         except (StationError, OSError) as error:
@@ -292,7 +319,8 @@ def cmd_import(db, args):
     for line in failed:
         print("  " + line)
     if failed:
-        print("НЕ очищай флешку: скопировано не всё.")
+        print("Эти файлы остались во «Входящих»." if from_inbox
+              else "НЕ очищай флешку: скопировано не всё.")
         return 1
     if files and not from_inbox:
         print("Все видео скопированы и сверены.")
@@ -343,25 +371,36 @@ def cmd_frames(db, args):
     return 1 if failed else 0
 
 
-def ask_gpt(codex, clip):
-    """Отправляет лист кадров в Codex и возвращает проверенное описание."""
-    sheet = f"{clip['hash'][:16]}.jpg"
-    answer = SHEETS / "answer.json"
-    answer.unlink(missing_ok=True)
-    prompt = PROMPT.format(n=GRID * GRID, duration=clip["duration"],
-                           step=clip["duration"] / (GRID * GRID))
-    result = subprocess.run(
-        [codex, "exec", "--model", MODEL, "--sandbox", "read-only", "--ephemeral",
-         "--skip-git-repo-check", "--output-schema", "schema.json", "-o", answer.name,
-         "--image", sheet, "-"],
-        input=prompt, cwd=SHEETS, capture_output=True, text=True, encoding="utf-8",
-        errors="replace", timeout=300)
-    if result.returncode or not answer.exists():
-        raise StationError((result.stderr or result.stdout).strip()[-400:] or "нет ответа")
+def ask_codex(codex, folder, image, prompt, schema):
+    """Отправляет картинку в Codex и возвращает ответ по схеме. Можно вызывать параллельно."""
+    stem = Path(image).stem
+    answer = folder / f"answer-{stem}.json"
+    form = folder / f"schema-{stem}.json"
+    form.write_text(json.dumps(schema), encoding="utf-8")
     try:
-        data = json.loads(answer.read_text(encoding="utf-8"))
+        result = subprocess.run(
+            [codex, "exec", "--model", MODEL, "--sandbox", "read-only", "--ephemeral",
+             "--skip-git-repo-check", "--output-schema", form.name, "-o", answer.name,
+             "--image", image, "-"],
+            input=prompt, cwd=folder, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=300)
+        if result.returncode or not answer.exists():
+            raise StationError((result.stderr or result.stdout).strip()[-400:] or "нет ответа")
+        return json.loads(answer.read_text(encoding="utf-8"))
     except ValueError:
         raise StationError("ответ не в формате JSON") from None
+    except subprocess.TimeoutExpired:
+        raise StationError("GPT не ответил за 5 минут") from None
+    finally:
+        answer.unlink(missing_ok=True)
+        form.unlink(missing_ok=True)
+
+
+def ask_gpt(codex, clip):
+    """Описывает клип по листу кадров."""
+    prompt = PROMPT.format(n=GRID * GRID, duration=clip["duration"],
+                           step=clip["duration"] / (GRID * GRID))
+    data = ask_codex(codex, SHEETS, f"{clip['hash'][:16]}.jpg", prompt, SCHEMA)
     check_answer(data)
     return data
 
@@ -378,7 +417,6 @@ def check_answer(data):
 
 def cmd_describe(db, args):
     codex = need_tool("codex")
-    (SHEETS / "schema.json").write_text(json.dumps(SCHEMA), encoding="utf-8")
     clips = db.execute("SELECT * FROM clips WHERE sheet = 1 AND description IS NULL"
                        " ORDER BY shot, path LIMIT ?", (args.limit,)).fetchall()
     done = in_a_row = 0
@@ -386,7 +424,7 @@ def cmd_describe(db, args):
         print(f"[{number}/{len(clips)}] {clip['path']}", flush=True)
         try:
             data = ask_gpt(codex, clip)
-        except (StationError, subprocess.TimeoutExpired) as error:
+        except StationError as error:
             print(f"    не получилось: {error}")
             in_a_row += 1
             if in_a_row == 3:
@@ -469,8 +507,8 @@ def main():
     p.set_defaults(run=cmd_check)
     p = sub.add_parser("import", help="забрать видео с флешки или разобрать «Входящие»")
     p.add_argument("source", nargs="?")
-    p.add_argument("--name", required=True, help="место или событие")
-    p.add_argument("--style", help="например, синематик или акро")
+    p.add_argument("--name", help="место или событие, можно не указывать")
+    p.add_argument("--style", help="синематик или акро, без ключа угадывается по файлу")
     p.add_argument("--date", type=valid_date, help="дата съёмки, если в файле она неверная")
     p.set_defaults(run=cmd_import)
     p = sub.add_parser("frames", help="сделать листы кадров и найти резкое движение")

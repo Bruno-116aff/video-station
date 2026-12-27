@@ -20,9 +20,9 @@ def temp_folder(test):
     return Path(temp.name)
 
 
-def video(path, source):
+def video(path, source, created="2026-12-20T10:00:00Z"):
     subprocess.run([find_tool("ffmpeg") or "ffmpeg", "-v", "error", "-f", "lavfi", "-i", source,
-                    "-metadata", "creation_time=2026-12-20T10:00:00Z", str(path)], check=True)
+                    "-metadata", f"creation_time={created}", str(path)], check=True)
 
 
 def run_script(test, script, home, *args, code=0):
@@ -65,6 +65,18 @@ class StationTest(unittest.TestCase):
         (self.card / "DJI_0001.MP4").rename(self.disk / "00_Входящие" / "phone.mp4")
         self.station("import", "--name", "дом")
         self.assertEqual([p.name for p in self.archived()], ["phone.mp4"])
+
+    def test_inbox_sorts_itself(self):
+        inbox = self.disk / "00_Входящие" / "DCIM"
+        inbox.mkdir()
+        (self.card / "DJI_0001.MP4").rename(inbox / "DJI_0001.MP4")
+        old = inbox / "HDZ_0001.mov"
+        video(old, "testsrc2=s=640x480:r=30:d=2", created="1980-01-01T00:00:00Z")
+        os.utime(old, (0, 0))
+        self.station("import")
+        folders = {p.name: p.parent.name for p in self.archived()}
+        self.assertEqual(folders["DJI_0001.MP4"], "2026-12-20_синематик")
+        self.assertTrue(folders["HDZ_0001.mov"].endswith("_акро_дата-импорта"))
 
     def test_catalog_works_without_disk(self):
         self.station("import", self.card, "--name", "озеро")

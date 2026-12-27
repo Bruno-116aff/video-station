@@ -1,13 +1,14 @@
 """Собирает маленький ролик от отметок до финала. Нужны ffmpeg и ffprobe."""
 import json
 import math
+import random
 import struct
 import unittest
 import wave
 from pathlib import Path
 
-from montage import find_beats, stretch
-from station import probe
+from montage import candidates, check_verdict, find_beats, measure, stretch
+from station import StationError, probe
 from test_station import run_script, temp_folder, video
 
 MONTAGE = Path(__file__).with_name("montage.py")
@@ -42,6 +43,43 @@ class BeatTest(unittest.TestCase):
                 beats = find_beats(base / "a.wav")
                 self.assertAlmostEqual(beats["bpm"], bpm, delta=0.4)
                 self.assertAlmostEqual(beats["first"], first, delta=0.04)
+
+
+def view(x, wide=64, high=36):
+    """Кадр вымышленного пейзажа, камера смещена на x точек."""
+    return bytes(int(128 + 50 * math.sin((x + i % wide) / 9) + 50 * math.sin((x + i % wide) / 23
+                     + i // wide / 7)) for i in range(wide * high))
+
+
+class PickTest(unittest.TestCase):
+    def flight(self):
+        """30 с при 10 к/с: полёт, помехи на 8-12 с, резкий поворот на 20-21 с."""
+        noise = random.Random(1)
+        frames, x = [], 0.0
+        for i in range(300):
+            x += 12 if 200 <= i < 210 else 0.6
+            snow = 80 <= i < 120 and i % 3 == 0
+            frames.append(noise.randbytes(64 * 36) if snow else view(x))
+        return measure(frames)
+
+    def test_turn_is_not_confused_with_flashes(self):
+        rows = self.flight()
+        best = candidates(rows, 30, "акро")[0]
+        self.assertTrue(best["start"] <= 20 <= best["end"], best)
+        self.assertGreater(sum(flash for _, flash, _ in rows[78:120]), 10)
+        self.assertEqual(sum(flash for _, flash, _ in rows[190:220]), 0)
+
+    def test_smooth_part_avoids_noise_and_turn(self):
+        for item in candidates(self.flight(), 30, "синематик")[:1]:
+            self.assertTrue(item["end"] <= 8.2 or item["start"] >= 11.8, item)
+            self.assertTrue(item["end"] <= 20 or item["start"] >= 20.9, item)
+
+    def test_bad_verdict_is_refused(self):
+        good = {"kind": "трюк", "score": 8, "first": 3, "last": 9, "what": "флип"}
+        self.assertEqual(check_verdict(good), good)
+        for change in ({"score": 11}, {"first": 10}, {"kind": "кот"}, {"last": True}):
+            with self.assertRaises(StationError):
+                check_verdict({**good, **change})
 
 
 class MontageTest(unittest.TestCase):
@@ -90,6 +128,14 @@ class MontageTest(unittest.TestCase):
         self.run_it(MONTAGE, "clean", "Мой ролик")
         self.assertFalse((self.folder / "draft-1.mp4").exists())
         self.assertTrue(final.exists() and (self.folder / "cut.json").exists())
+
+    def test_works_without_marks(self):
+        self.assertIn("pick", self.run_it(MONTAGE, "look", "Мой ролик", code=1))
+        self.run_it(MONTAGE, "pick", "Мой ролик", "--no-gpt")
+        self.run_it(MONTAGE, "look", "Мой ролик")
+        brief = (self.folder / "brief.md").read_text("utf-8")
+        self.assertIn("| авто |", brief)
+        self.assertNotIn("| автор |", brief)
 
     def test_mistakes_are_explained(self):
         self.write([{"clip": "DJI_0001", "in": 1, "out": 99}])
