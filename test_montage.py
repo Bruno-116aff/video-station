@@ -8,8 +8,8 @@ import wave
 from pathlib import Path
 
 import motion
-from montage import (beat_counts, candidates, check_ranking, check_verdict, find_beats, measure,
-                     shot_moment, stretch)
+from montage import (beat_counts, candidates, check_ranking, check_verdict, find_beats, lift_start,
+                     measure, shot_moment, stretch)
 from station import StationError, probe
 from test_station import run_script, temp_folder, video
 
@@ -111,6 +111,11 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(list(beat_counts(4, 0.6)), [8, 4])
         self.assertEqual(list(beat_counts(4, 0.5)), [8, 4])
         self.assertEqual(list(beat_counts(1, 0.6)), [4, 2])
+
+    def test_music_lift_meets_a_cut(self):
+        beats = {"bpm": 75, "first": 0.06, "lift": 12.86}
+        self.assertAlmostEqual(lift_start(beats, [6, 4, 6, 8, 6]), 0.06)
+        self.assertEqual(lift_start({**beats, "lift": 1}, [8, 8]), 0)
 
     def test_order_by_time_in_name(self):
         early = {"shot": "2026-12-25", "path": "a/dji_fly_20261225_163730_102_1_video.mp4"}

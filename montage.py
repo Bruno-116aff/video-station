@@ -172,50 +172,75 @@ def read_auto(db, folder, marks):
     return found
 
 
+def loudness(path):
+    """Громкость баса, середины и верхов 100 раз в секунду."""
+    bands = []
+    for band in ("lowpass=f=160", "highpass=f=160,lowpass=f=2000", "highpass=f=2000"):
+        raw = run_ffmpeg(["-i", path, "-vn", "-ac", "1", "-af", band, "-ar", "8000",
+                          "-f", "s16le", "pipe:1"], capture=True)
+        samples = array.array("h", raw[:len(raw) // 2 * 2])
+        if sys.byteorder == "big":
+            samples.byteswap()
+        step = 8000 // BEAT_RATE
+        bands.append([sum(map(abs, samples[i:i + step])) / step
+                      for i in range(0, len(samples) - step + 1, step)])
+    return bands
+
+
 def find_beats(path):
-    """Темп и время первой доли. Рассчитано на музыку с ровным ритмом."""
-    raw = run_ffmpeg(["-i", path, "-vn", "-ac", "1", "-af", "lowpass=f=160", "-ar", "4000",
-                      "-f", "s16le", "pipe:1"], capture=True)
-    samples = array.array("h", raw[:len(raw) // 2 * 2])
-    if sys.byteorder == "big":
-        samples.byteswap()
-    step = 4000 // BEAT_RATE
-    level = [math.log1p(sum(map(abs, samples[i:i + step])) / step)
-             for i in range(0, len(samples) - step + 1, step)]
-    rise = [max(0.0, b - a) for a, b in zip(level, level[1:])]
+    """Темп, время первой доли и место, где музыка заметно набирает силу."""
+    bands = loudness(path)
+    levels = [[math.log1p(value) for value in band] for band in bands]
+    rise = [sum(max(0.0, band[i + 1] - band[i]) for band in levels)
+            for i in range(len(levels[0]) - 1)]
     if len(rise) < BEAT_RATE * 5 or not any(rise):
         return None
-    mean = sum(rise) / len(rise)
-    rise = [value - mean for value in rise]
-    power = sum(value * value for value in rise)
+    part = rise[:BEAT_RATE * 120]
+    near = [statistics.fmean(part[max(0, i - 25):i + 26]) for i in range(len(part))]
+    part = [value - mean for value, mean in zip(part, near)]
+    power = sum(map(abs, part)) or 1
 
-    def match(lag):
-        return sum(a * b for a, b in zip(rise, rise[lag:])) / power
+    def pulse(bpm):
+        """Насколько удары повторяются с этим темпом и в какой момент первый."""
+        turn = 2 * math.pi * bpm / 60 / BEAT_RATE
+        real = sum(value * math.cos(turn * i) for i, value in enumerate(part))
+        imag = sum(value * math.sin(turn * i) for i, value in enumerate(part))
+        return math.hypot(real, imag) / power, math.atan2(imag, real) % (2 * math.pi) / turn
 
-    # Берём темп 80-160: удвоенный и половинный темп дают ту же сетку склеек.
-    lags = range(BEAT_RATE * 60 // 160, BEAT_RATE * 60 // 80 + 1)
-    scores = {lag: match(lag) for lag in lags}
-    lag = max(scores, key=scores.get)
-    # Уточняем период по далёким повторам, иначе сетка уплывает к концу трека.
-    period = float(lag)
-    for times in (4, 16, 64):
-        near = round(period * times)
-        if near + 3 >= len(rise) // 2:
-            break
-        reach = 2 if times > 4 else 3
-        best = max(range(near - reach, near + reach + 1), key=match)
-        period = best / times
+    def fit(bpm):
+        return pulse(bpm)[0] + pulse(bpm * 2)[0]
 
-    def phase_score(start):
-        total, position = 0.0, float(start)
-        while position < len(rise):
-            total += rise[int(position)]
-            position += period
-        return total
+    # Темп ищем от 70 до 140: вдвое быстрее или медленнее даёт ту же сетку склеек.
+    step = min(0.5, 20 / (len(part) / BEAT_RATE))
+    tempos = [70 + step * i for i in range(int(70 / step) + 1)]
+    scores = {bpm: fit(bpm) for bpm in tempos}
+    best = max(scores, key=scores.get)
+    usual = statistics.median(scores.values()) or 1
+    while step > 0.01:
+        step /= 3
+        best = max((best - 2 * step, best - step, best, best + step, best + 2 * step), key=fit)
+    period = BEAT_RATE * 60 / best
+    # Сильная доля это та из двух половин, где ударов больше.
+    first = pulse(best * 2)[1]
+    first = max((first % period, (first + period / 2) % period), key=lambda start: sum(
+        max(part[max(0, round(start + k * period) - 2):round(start + k * period) + 3], default=0)
+        for k in range(int((len(part) - start) / period))))
+    beats = {"bpm": round(best, 2), "first": round((first + 1) / BEAT_RATE, 3),
+             "confidence": round(fit(best) / usual, 1)}
 
-    first = max(range(math.ceil(period)), key=phase_score)
-    return {"bpm": round(60 * BEAT_RATE / period, 2), "first": round((first + 1) / BEAT_RATE, 3),
-            "confidence": round(scores[lag], 2)}
+    total = [sum(values) for values in zip(*bands)]
+    span = round(4 * period)
+    growth = {}
+    for beat in range(4, int((len(total) - 2 * span) / period)):
+        at = round(first + beat * period)
+        before = statistics.fmean(total[max(0, at - span):at])
+        if before > max(total) / 100:
+            growth[beat] = statistics.fmean(total[at:at + span]) / before
+    if growth:
+        beat = max(growth, key=growth.get)
+        if growth[beat] > 1.25:
+            beats["lift"] = round(beats["first"] + beat * 60 / best, 2)
+    return beats
 
 
 def proxy_path(digest):
@@ -481,7 +506,8 @@ def cmd_look(db, args):
     (folder / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
     if beats:
         lines.append(f"Музыка: {beats['bpm']} BPM, первая доля {beats['first']} с,"
-                     f" уверенность {beats['confidence']} (меньше 0.2: проверь на слух)")
+                     f" уверенность {beats['confidence']} (меньше 3: ритм неровный, проверь на слух)"
+                     + (f", музыка набирает силу на {beats['lift']} с" if "lift" in beats else ""))
     else:
         lines.append("Музыка: ровный ритм не найден" if music else "Музыки нет")
     ranked = [mark for mark in marks if "place" in mark]
@@ -806,6 +832,8 @@ def cmd_plan(db, args):
     rates = [clip["fps"] for clip in (shot["clip"] for shot in chosen) if clip["fps"]]
     rate = min(30, statistics.median(rates)) if rates else 30
     plan = {"fps": round(rate, 2), "fade_in": 0.3, "fade_out": 1.5, "cuts": cuts}
+    if beats and "lift" in beats:
+        plan["music_start"] = lift_start(beats, [cut["beats"] for cut in cuts])
     path.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
     load_plan(db, folder)
     print(f"Планов: {len(cuts)}. Список склеек: {path}")
@@ -815,6 +843,16 @@ def shot_moment(clip):
     """Время съёмки: в каталоге только дата, а час и минуты DJI и телефон пишут в имя файла."""
     name = re.search(r"(20\d{6})[_-]?(\d{6})", Path(clip["path"]).name)
     return (clip["shot"] or "", name.group(2) if name else "", clip["path"])
+
+
+def lift_start(beats, counts):
+    """Откуда включить музыку, чтобы её подъём пришёлся на склейку ближе к середине ролика."""
+    period = 60 / beats["bpm"]
+    joints = [sum(counts[:i]) * period for i in range(1, len(counts))]
+    fit = [at for at in joints if at <= beats["lift"]]
+    if not fit:
+        return 0
+    return round(beats["lift"] - min(fit, key=lambda at: abs(at - 0.55 * sum(counts) * period)), 2)
 
 
 def beat_counts(pace, period):
