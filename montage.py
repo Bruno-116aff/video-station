@@ -707,7 +707,7 @@ def main():
                                                     " выгрузка")
             p.add_argument("--style", help="синематик, акро или телефон")
             p.add_argument("--limit", type=int, default=40, help="сколько отрезков покажем GPT")
-            p.add_argument("--count", type=int, default=12, help="сколько моментов оставить")
+            p.add_argument("--count", type=int, default=20, help="сколько моментов оставить")
             p.add_argument("--no-gpt", action="store_true", help="отобрать только по движению")
         if name in ("draft", "final"):
             p.add_argument("--vertical", action="store_true", help="9:16 для Shorts и Reels")
