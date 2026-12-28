@@ -25,7 +25,7 @@ LICENSE = "creativecommons.org/licenses/by/4.0"
 FOLDER = HOME / "music"
 CATALOG = FOLDER / "catalog.json"
 FRESH = 30  # дней до обновления списка треков
-TRIES = 5  # столько треков скачиваем и меряем за один подбор
+TRIES = 6  # столько треков скачиваем и меряем за один подбор
 SURE = 3  # ниже этой уверенности ритм неровный
 SEASONAL = {"christmas", "halloween"}
 
@@ -102,7 +102,7 @@ def rhythm(beats, wanted, before_lift):
     if not beats or beats["confidence"] < SURE:
         return None
     low, high = wanted["bpm"]
-    value = min(beats["confidence"], 6) / 2 - max(0, low - beats["bpm"], beats["bpm"] - high) / 10
+    value = min(beats["confidence"], 6) / 2 - max(0, low - beats["bpm"], beats["bpm"] - high) / 3
     need = before_lift * 60 / beats["bpm"]
     if "lift" in beats:
         value += 2 if beats["lift"] >= need else 0.5

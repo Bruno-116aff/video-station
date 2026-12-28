@@ -674,6 +674,7 @@ def load_plan(db, folder):
             "clip": clip, "start": start, "end": end, "speed": speed, "ramp": ramp, "via": via,
             "frames": last - frame,
             "at": position, "mix": round(number_in(cut, "mix", 0, 0, 2) * fps),
+            "segment": cut.get("segment"),
             "scene": str(cut.get("scene", "")), "x": number_in(cut, "x", 0.5, 0, 1), "fit": cut.get("fit"),
             "contrast": number_in(cut, "contrast", 1, 0.5, 2),
             "saturation": number_in(cut, "saturation", 1, 0, 3),
@@ -894,6 +895,9 @@ def plan_from_index(db, folder, args, beats):
     text, sub = day_title(used), args.title or ""
     if style.get("title") and (text or sub):
         plan["title"] = {"text": text or sub, "sub": sub if text else "", **style["title"]}
+        # Титр живёт только на первом плане: на втором фон уже другой.
+        first = cuts[0]["beats"] * 60 / beats["bpm"]
+        plan["title"]["to"] = round(max(plan["title"]["from"] + 1, min(style["title"]["to"], first - 0.1)), 2)
     return plan
 
 
@@ -919,7 +923,7 @@ def save_plan(db, folder, plan, beats):
     show_board(db, folder)
 
 
-def review(plan, music=True):
+def review(db, folder, plan):
     """Ошибки, которые видно по списку склеек ещё до сборки. Рендер на них не тратим."""
     notes, cuts = [], plan["cuts"]
     names = [cut["scene"] for cut in cuts]
@@ -930,7 +934,7 @@ def review(plan, music=True):
         if n > 2 and cut["via"] in ("left", "right", "up", "down") and all(
                 old["via"] == cut["via"] for old in cuts[n - 3:n]):
             notes.append(f"планы {n - 2}-{n}: {effects.VIA_NAMES[cut['via']]} три раза подряд")
-        if n > 1 and names[n - 1] and names[n - 1] == names[n - 2]:
+        if n > 1 and names[n - 1] and names[n - 1] == names[n - 2] and not cut["segment"]:
             notes.append(f"планы {n - 1} и {n}: подряд одно и то же, «{names[n - 1]}»")
         for m, old in enumerate(cuts[:n - 1], 1):
             if (old["clip"]["hash"] == cut["clip"]["hash"]
@@ -947,7 +951,13 @@ def review(plan, music=True):
         notes.append("переход движением на каждом стыке: оставь часть склеек прямыми")
     if not 15 <= plan["duration"] <= 45:
         notes.append(f"длина {plan['duration']:.0f} с, обычно 20–35")
-    if not music:
+    title = plan["title"]
+    if title and len(cuts) > 1 and title["to"] > cuts[1]["at"] + 0.05:
+        notes.append("титр переходит на второй план: закончи его до первой склейки (to в title)")
+    if any(cut["segment"] for cut in cuts):
+        import index
+        notes += director.seen_faults(db, cuts, index.STRIPS)
+    if not music_file(folder):
         notes.append("нет музыки: склейкам не под что попадать")
     return notes
 
@@ -978,7 +988,7 @@ def show_board(db, folder):
     for n, cut in enumerate(plan["cuts"], 1):
         print(f"{n}. {clock(cut['at'])}, {cut['frames'] / float(plan['fps']):.1f} с, {joint_name(cut) if n > 1 else 'начало'},"
               f" {cut['scene'] or 'без описания'}: {cut['clip']['path'].rsplit('/', 1)[-1]} с {clock(cut['start'])}")
-    notes = review(plan, bool(music_file(folder)))
+    notes = review(db, folder, plan)
     print("\n".join(["Замечания по списку: " + ("нет" if not notes else ""), *("  " + n for n in notes)]))
     print(f"Длина {plan['duration']:.1f} с. Раскадровка: {folder / 'board.jpg'} (в ряду два плана по три кадра)")
 
@@ -1156,7 +1166,8 @@ def check_joints(plan, video, folder, version):
         notes = []
         if top > 0.5:
             notes.append("быстрый поворот, возможен смаз")
-        if cut["scene"] and cut["scene"] in [c["scene"] for c in plan["cuts"][:number - 1]]:
+        if (cut["scene"] and not cut["segment"]
+                and cut["scene"] in [c["scene"] for c in plan["cuts"][:number - 1]]):
             notes.append("то же место уже было")
         warnings += len(notes)
         lines.append(f"план {number}: {(edges[number] - edges[number - 1]) / fps:.1f} с,"
@@ -1206,9 +1217,12 @@ def cmd_draft(db, args):
     if version > DRAFTS and not args.more:
         raise StationError(f"Уже {version - 1} черновика. Покажи автору последний и спроси, что править."
                            " Если автор просит ещё один: --more")
-    notes = review(plan, bool(music_file(folder)))
+    notes = review(db, folder, plan)
     if notes:
         print("Замечания по списку:\n  " + "\n  ".join(notes))
+        if not args.as_is:
+            raise StationError("Сначала исправь замечания: swap или правка cut.json. Если план хорош и так,"
+                               " посмотри на board.jpg и собери с --as-is")
     sources = []
     for cut in plan["cuts"]:
         proxy = proxy_path(cut["clip"]["hash"])
@@ -1314,6 +1328,7 @@ def main():
         if name == "swap":
             p.add_argument("pairs", nargs="+", metavar="план=фрагмент")
         if name == "draft":
+            p.add_argument("--as-is", action="store_true", help="собрать, несмотря на замечания по списку")
             p.add_argument("--more", action="store_true", help=f"собрать, даже если черновиков уже {DRAFTS}")
         if name == "final":
             p.add_argument("--height", type=int, choices=(1080, 1440, 2160))

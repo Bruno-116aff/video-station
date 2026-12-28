@@ -186,6 +186,13 @@ class DirectorTest(unittest.TestCase):
         self.assertGreater(director.likeness(a, b, {1: same, 2: same}),
                            director.likeness(a, b, {1: same, 2: other}) + 0.4)
 
+    def test_dark_shot_loses(self):
+        rows = [segment(n) for n in range(4)]
+        looks = {n: bytes([5 if n == 1 else 60 * n + 40] * 384) for n in range(4)}
+        places = director.choose(rows, self.slots, looks, lambda *_: True, lambda *_: False, 3)
+        self.assertEqual(places, [0, 2, 3])
+        self.assertEqual(director.darkness(looks[1]), 1)
+
     def test_via_follows_motion(self):
         def row(x):
             return {"motion_in": f"[{x}, 0, 0]", "motion_out": f"[{x}, 0, 0]"}
@@ -277,7 +284,7 @@ class MontageTest(unittest.TestCase):
         self.assertRegex((self.folder / "brief.md").read_text("utf-8"), r"(119\.9|120\.0)\d? BPM")
 
         self.disk.rename(self.base / "отключён")
-        self.run_it(MONTAGE, "draft", "Мой ролик")
+        self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is")
         self.assertIn("не подключён", self.run_it(MONTAGE, "final", "Мой ролик", code=1))
         (self.base / "отключён").rename(self.disk)
         draft = probe(self.folder / "draft-1.mp4")
@@ -312,7 +319,8 @@ class MontageTest(unittest.TestCase):
         data = json.loads((self.folder / "cut.json").read_text("utf-8"))
         self.assertEqual(data["cuts"][1]["segment"], number)
         self.assertIn("5=42", self.run_it(MONTAGE, "swap", "Мой ролик", "99=1", code=1))
-        self.run_it(MONTAGE, "draft", "Мой ролик")
+        self.assertIn("--as-is", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
+        self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is")
         self.assertIn("не менялся", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
         for number in (2, 3):
             (self.folder / f"draft-{number}.json").write_text("{}", "utf-8")
@@ -336,20 +344,20 @@ class MontageTest(unittest.TestCase):
         self.assertEqual([cut["beats"] for cut in data["cuts"]], [4, 4])
         data["cuts"][1]["mix"] = 0.4
         self.write(data["cuts"], snap=True)
-        out = self.run_it(MONTAGE, "draft", "Мой ролик")
+        out = self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is")
         self.assertIn("растворение", out)
         self.assertTrue((self.folder / "joints-1.jpg").exists())
         self.assertAlmostEqual(probe(self.folder / "draft-1.mp4")["duration"], 4.25, delta=0.1)
         data["cuts"][1].update(mix=0.4, speed=[1, 2])
         self.write(data["cuts"])
-        self.assertIn("mix", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
+        self.assertIn("mix", self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is", code=1))
 
     def test_carried_joints(self):
         cuts = [{"clip": "DJI_0001", "in": 1, "beats": 4, "ramp": "out"}]
         cuts += [{"clip": "DJI_0001", "in": 5, "beats": 4, "via": via} for via in ("left", "out")]
         self.write(cuts, title={"text": "Озеро", "sub": "лето"})
         self.run_it(MONTAGE, "look", "Мой ролик")
-        out = self.run_it(MONTAGE, "draft", "Мой ролик")
+        out = self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is")
         self.assertIn("рывок влево", out)
         draft = probe(self.folder / "draft-1.mp4")
         self.assertAlmostEqual(draft["duration"], 6.25, delta=0.1)

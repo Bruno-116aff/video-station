@@ -16,6 +16,8 @@ STYLES = PROJECT / "styles"
 POOL = 24  # столько кандидатов GPT видит в одном запросе
 LOOK_SIZE = (16, 8)  # до такого размера сжимаем полоску, чтобы сравнить картинки
 EDGE = 0.3  # секунд запаса по краям клипа
+DARK = 0.42  # такая доля почти чёрного кадра уже заметна зрителю
+ALIKE = 14  # средняя разница цвета полосок, при которой соседние планы выглядят одинаково
 SIDEWAYS = 0.02  # быстрее этого камера заметно едет вбок
 SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["shots"],
@@ -76,6 +78,32 @@ def shrink(rows, folder):
         return dict(zip((row["id"] for row in rows), pool.map(small, rows)))
 
 
+def apart(one, two):
+    return sum(abs(x - y) for x, y in zip(one, two)) / len(one)
+
+
+def darkness(look):
+    """Доля почти чёрного в кадре."""
+    if not look:
+        return 0
+    light = [(look[i] * 3 + look[i + 1] * 6 + look[i + 2]) / 10 for i in range(0, len(look), 3)]
+    return sum(value < 30 for value in light) / len(light)
+
+
+def seen_faults(db, cuts, strips):
+    """Что видно по картинке, а не по названию: почти чёрные планы и похожие соседи."""
+    import index
+    wanted = {cut["segment"] for cut in cuts if cut["segment"]}
+    looks = shrink([row for row in index.segments(db) if row["id"] in wanted], strips)
+    looks = [looks.get(cut["segment"]) for cut in cuts]
+    notes = [f"план {n}: кадр почти чёрный на {darkness(look):.0%}"
+             for n, look in enumerate(looks, 1) if darkness(look) > DARK]
+    for n, (one, two) in enumerate(zip(looks, looks[1:]), 1):
+        if one and two and apart(one, two) < ALIKE:
+            notes.append(f"планы {n} и {n + 1}: подряд почти одинаковые картинки")
+    return notes
+
+
 def likeness(one, two, looks):
     """Насколько зритель примет два фрагмента за повтор: 0 разные, больше 1 почти одно и то же."""
     value = 0.35 * (one["subject"] == two["subject"]) + 0.15 * (one["light"] == two["light"])
@@ -85,7 +113,7 @@ def likeness(one, two, looks):
     value += 0.5 * len(tags[0] & tags[1]) / max(1, len(tags[0] | tags[1]))
     a, b = looks.get(one["id"]), looks.get(two["id"])
     if a and b:
-        value += max(0.0, 0.6 - sum(abs(x - y) for x, y in zip(a, b)) / len(a) / 50)
+        value += max(0.0, 1.2 - apart(a, b) / 20)
     return value
 
 
@@ -97,11 +125,12 @@ def slot_speed(slot, row):
     return speed
 
 
-def merit(slot, row, last):
+def merit(slot, row, last, look=None):
     """Насколько фрагмент хорош именно на этом месте."""
     use = row["use"] or ""
     value = {"сильный": 2.0, "обычный": 1.1}.get(row["grade"], 0.8) + 0.2 * ((row["rating"] or 3) - 3)
     value += 0.3 * (row["size"] != "общий") - 0.3 * (min(row["width"], row["height"]) < 1440)
+    value -= 3 * max(0, darkness(look) - 0.3)
     value -= row["size"] in ("средний", "близкий") and "люди" in (row["tags"] or "")
     role = slot.get("role")
     if role == "главный":
@@ -138,7 +167,7 @@ def choose(rows, slots, looks, fits, clash, repeat):
 
     def worth(n, place):
         if (n, place) not in merits:
-            merits[n, place] = merit(slots[n], rows[place], n == count - 1)
+            merits[n, place] = merit(slots[n], rows[place], n == count - 1, looks.get(rows[place]["id"]))
         return merits[n, place]
 
     def legal(places):
@@ -230,7 +259,7 @@ def pool_of(rows, places, looks, slots):
     slot = {"role": "главный"}
     while len(chosen) < min(POOL, len(rows)):
         rest = [p for p in range(len(rows)) if p not in chosen]
-        chosen.append(max(rest, key=lambda p: merit(slot, rows[p], False) - 2 * max(
+        chosen.append(max(rest, key=lambda p: merit(slot, rows[p], False, looks.get(rows[p]["id"])) - 2 * max(
             likeness(rows[p], rows[old], looks) for old in chosen)))
     return sorted(chosen)
 
