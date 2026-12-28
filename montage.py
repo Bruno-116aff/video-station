@@ -875,13 +875,17 @@ def day_title(rows):
     return " – ".join(dict.fromkeys((names[0], names[-1]))) if names else ""
 
 
-def plan_from_index(db, args, beats):
+def plan_from_index(db, folder, args, beats):
     """Монтаж по шаблону стиля: места, ритм и переходы из styles, планы из индекса."""
     import index  # index сам пользуется этим файлом
 
     style = director.read_style(args.style)
     rows = index.find(db, args.index or [])
-    cuts, slots = director.direct(db, rows, style, 60 / beats["bpm"], index.STRIPS, not args.no_gpt)
+    if args.last:
+        last = max((row["shot"] or "" for row in rows), default="")
+        rows = [row for row in rows if (row["shot"] or "") == last]
+    cuts, slots = director.direct(db, rows, style, 60 / beats["bpm"], index.STRIPS, folder, run_ffmpeg,
+                                  not args.no_gpt)
     used = [row for row in rows if row["id"] in {cut["segment"] for cut in cuts}]
     plan = {"style": args.style, "vertical": used[0]["height"] > used[0]["width"],
             "fps": director.usual_rate(used), "fade_in": style.get("fade_in", 0.2),
@@ -998,6 +1002,23 @@ def cmd_music(db, args):
     show_board(db, folder)
 
 
+def cmd_swap(db, args):
+    """Меняет планы на фрагменты индекса: 5=42 ставит фрагмент №42 на место пятого плана."""
+    import index
+    folder = project_folder(args.project)
+    data = json.loads((folder / "cut.json").read_text(encoding="utf-8-sig"))
+    beats = json.loads((folder / "beats.json").read_text(encoding="utf-8")) or {}
+    period = 60 / number_in({**beats, **data}, "bpm", None, 40, 240)
+    rows = {row["id"]: row for row in index.segments(db)}
+    for text in args.pairs:
+        pair = re.fullmatch(r"(\d+)=(\d+)", text)
+        if not pair or not 1 <= int(pair[1]) <= len(data["cuts"]) or int(pair[2]) not in rows:
+            raise StationError(f"{text}: нужно «номер плана=номер фрагмента», например 5=42")
+        director.replace(db, data["cuts"][int(pair[1]) - 1], rows[int(pair[2])], period)
+    (folder / "cut.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    show_board(db, folder)
+
+
 def cmd_board(db, args):
     show_board(db, project_folder(args.project))
 
@@ -1012,7 +1033,7 @@ def cmd_plan(db, args):
         if not beats:
             raise StationError("Для монтажа по индексу нужна музыка с ритмом: new ... --music")
         (folder / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
-        return save_plan(db, folder, plan_from_index(db, args, beats), beats)
+        return save_plan(db, folder, plan_from_index(db, folder, args, beats), beats)
     shots = args.shots or 6
     marks = read_marks(db, folder)
     moments = [{**mark, "place": 0, "scene": f"отметка {n}"} for n, mark in enumerate(marks)]
@@ -1261,6 +1282,7 @@ def main():
             ("look", cmd_look, "сделать частые кадры вокруг отметок и найти биты"),
             ("plan", cmd_plan, "самому составить cut.json по правилам из RULES.md"),
             ("music", cmd_music, "заменить музыку, планы оставить"),
+            ("swap", cmd_swap, "заменить планы фрагментами индекса: 5=42"),
             ("board", cmd_board, "раскадровка и замечания по cut.json без рендера"),
             ("draft", cmd_draft, "собрать черновик по cut.json"),
             ("final", cmd_final, "собрать финал из оригиналов"),
@@ -1284,10 +1306,13 @@ def main():
                            help="монтаж из индекса, слова сужают выбор")
             p.add_argument("--style", help=f"шаблон монтажа: {', '.join(director.styles())}")
             p.add_argument("--title", help="подпись под датой, обычно название места")
+            p.add_argument("--last", action="store_true", help="только последний съёмочный день")
             p.add_argument("--no-gpt", action="store_true", help="планы выбирает только ПК")
             p.add_argument("--pace", type=float, default=4, help="примерная длина плана, секунд")
         if name in ("draft", "final"):
             p.add_argument("--vertical", action="store_true", help="9:16 для Shorts и Reels")
+        if name == "swap":
+            p.add_argument("pairs", nargs="+", metavar="план=фрагмент")
         if name == "draft":
             p.add_argument("--more", action="store_true", help=f"собрать, даже если черновиков уже {DRAFTS}")
         if name == "final":

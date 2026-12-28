@@ -306,6 +306,12 @@ class MontageTest(unittest.TestCase):
         data = json.loads((self.folder / "cut.json").read_text("utf-8"))
         self.assertEqual((data["title"]["text"], data["title"]["sub"]), ("20.12", "Озеро"))
         self.assertGreaterEqual(len(data["cuts"]), 3)
+        self.assertTrue((self.folder / "pool.jpg").exists())
+        number = data["cuts"][0]["segment"]
+        self.run_it(MONTAGE, "swap", "Мой ролик", f"2={number}")
+        data = json.loads((self.folder / "cut.json").read_text("utf-8"))
+        self.assertEqual(data["cuts"][1]["segment"], number)
+        self.assertIn("5=42", self.run_it(MONTAGE, "swap", "Мой ролик", "99=1", code=1))
         self.run_it(MONTAGE, "draft", "Мой ролик")
         self.assertIn("не менялся", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
         for number in (2, 3):

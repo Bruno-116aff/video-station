@@ -181,6 +181,49 @@ def choose(rows, slots, looks, fits, clash, repeat):
     return best[1] if best else None
 
 
+def start_for(row, track, duration, period, beats, speed=1, ramp=None, mix=0):
+    """С какой секунды взять фрагмент, чтобы план был ровным и хватило исходника. None: не влезает."""
+    low = max(EDGE + mix * speed, row["start"] - 1)
+    high = min(duration - EDGE - mix * speed, row["end"] + 2)
+    length = needed(beats * period, (speed, speed), ramp) + 0.1
+    return motion.calm_start(track, low, high, length, row["start"])
+
+
+def clip_track(db, row):
+    track, duration = db.execute("SELECT track, duration FROM clips WHERE hash = ?", (row["hash"],)).fetchone()
+    return json.loads(track), duration
+
+
+def replace(db, cut, row, period):
+    """Ставит на место плана другой фрагмент: длина в долях и переходы остаются."""
+    speed = cut.get("speed", 1)
+    if "beats" not in cut or isinstance(speed, list):
+        raise StationError("Замена работает для планов с beats и постоянной скоростью")
+    speed = slot_speed({"speed": speed}, row)
+    start = start_for(row, *clip_track(db, row), period, cut["beats"], speed, cut.get("ramp"), cut.get("mix", 0))
+    if start is None:
+        raise StationError(f"Фрагмент {row['id']} короток для этого места")
+    cut.update(clip=row["path"], segment=row["id"], scene=row["subject"], speed=speed)
+    cut["in"] = round(start, 2)
+
+
+def pool_sheet(rows, pool, strips, folder, run):
+    """Лист кандидатов для монтажёра: по два фрагмента в ряд, номера в pool.txt."""
+    from index import strip_name
+    files = [strips / strip_name(rows[p]) for p in pool]
+    inputs = [part for file in files for part in ("-i", file)]
+    # Полоски разной формы приводим к одной, иначе их не сложить в лист.
+    size = "scale=800:360:force_original_aspect_ratio=decrease,pad=800:360:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    graph = ";".join(f"[{n}:v]{size}[s{n}]" for n in range(len(files)))
+    graph += ";" + "".join(f"[s{n}]" for n in range(len(files))) + f"concat=n={len(files)}:v=1:a=0,"
+    run([*inputs, "-filter_complex", graph + f"tile=2x{-(-len(files) // 2)}:padding=6", "-frames:v", "1",
+         "-update", "1", "-q:v", "4", folder / "pool.jpg"])
+    (folder / "pool.txt").write_text("".join(
+        f"ряд {n // 2 + 1} {'справа' if n % 2 else 'слева'}: №{rows[p]['id']}, {rows[p]['subject']},"
+        f" {rows[p]['light']}, {rows[p]['size']}, {rows[p]['move']}, {rows[p]['grade']}\n"
+        for n, p in enumerate(pool)), encoding="utf-8")
+
+
 def pool_of(rows, places, looks, slots):
     """Кандидаты для GPT: выбор ПК и самые непохожие на него сильные фрагменты."""
     chosen = list(places)
@@ -232,8 +275,8 @@ def ask(codex, folder, style, rows, pool, places, slots, fits, clash):
     return None
 
 
-def direct(db, rows, style, period, strips, use_gpt=True):
-    """Возвращает планы для cut.json: по одному на каждое место шаблона."""
+def direct(db, rows, style, period, strips, folder, run, use_gpt=True):
+    """Возвращает планы для cut.json: по одному на каждое место шаблона. run запускает ffmpeg."""
     rows = sorted(usable(rows), key=lambda row: (row["taken"] or row["shot"] or "", row["path"], row["start"]))
     slots = [dict(slot) for slot in style["slots"]]
     if len(rows) < 3:
@@ -243,18 +286,12 @@ def direct(db, rows, style, period, strips, use_gpt=True):
     tracks, lengths = {}, {}
     for row in rows:
         if row["hash"] not in tracks:
-            tracks[row["hash"]], lengths[row["hash"]] = db.execute(
-                "SELECT track, duration FROM clips WHERE hash = ?", (row["hash"],)).fetchone()
-            tracks[row["hash"]] = json.loads(tracks[row["hash"]])
+            tracks[row["hash"]], lengths[row["hash"]] = clip_track(db, row)
 
     @cache
-    def place_in(place, beats, speed, ramp, mix):
-        """С какой секунды взять фрагмент, чтобы план был ровным и хватило исходника."""
+    def place_in(place, *settings):
         row = rows[place]
-        length = needed(beats * period, (speed, speed), ramp) + 0.1
-        low = max(EDGE + mix * speed, row["start"] - 1)
-        high = min(lengths[row["hash"]] - EDGE - mix * speed, row["end"] + 2)
-        return motion.calm_start(tracks[row["hash"]], low, high, length, row["start"])
+        return start_for(row, tracks[row["hash"]], lengths[row["hash"]], period, *settings)
 
     def start_of(slot, place):
         return place_in(place, slot["beats"], slot_speed(slot, rows[place]), slot.get("ramp"),
@@ -283,14 +320,15 @@ def direct(db, rows, style, period, strips, use_gpt=True):
         raise StationError("Фрагменты слишком короткие для этого стиля")
     shots = [(place, rows[place]["subject"]) for place in places]
     codex = find_tool("codex") if use_gpt else None
+    pool = pool_of(rows, places, looks, slots)
+    pool_sheet(rows, pool, strips, folder, run)
     if codex:
-        pool = pool_of(rows, places, looks, slots)
         print(f"GPT выбирает планы: {len(slots)} мест, {len(pool)} кандидатов", flush=True)
         answer = ask(codex, strips, style, rows, pool, places, slots, fits, clash)
         if answer:
             shots = answer
         else:
-            print("Остаётся выбор ПК. Проверь его по board.jpg")
+            print("Остаётся выбор ПК. Проверь его по board.jpg, замены видно в pool.jpg")
 
     cuts, vias = [], []
     for n, (slot, (place, scene)) in enumerate(zip(slots, shots)):
