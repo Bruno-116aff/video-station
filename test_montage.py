@@ -325,7 +325,9 @@ class MontageTest(unittest.TestCase):
         for number in (2, 3):
             (self.folder / f"draft-{number}.json").write_text("{}", "utf-8")
         self.assertIn("--more", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
-        self.run_it(MONTAGE, "music", "Мой ролик", "--music", self.base / "track.wav")
+        click_track(self.base / "slow.wav", 75, 0.25, 30)
+        self.run_it(MONTAGE, "music", "Мой ролик", "--music", self.base / "slow.wav")
+        self.assertEqual(json.loads((self.folder / "beats.json").read_text("utf-8"))["bpm"] // 1, 75)
 
     def test_works_without_marks(self):
         self.assertIn("pick", self.run_it(MONTAGE, "look", "Мой ролик", code=1))

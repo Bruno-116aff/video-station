@@ -62,6 +62,8 @@ def catalog():
     """Список треков с сайта. Хранится на ПК, поэтому сеть нужна раз в месяц."""
     old = json.loads(CATALOG.read_text(encoding="utf-8")) if CATALOG.exists() else None
     today = dt.date.today()
+    if old:
+        old.setdefault("rhythm", {})
     if old and (today - dt.date.fromisoformat(old["day"])).days < FRESH:
         return old
     tracks, page, pages = [], 1, 1
@@ -76,7 +78,7 @@ def catalog():
         if old:
             return old
         raise
-    data = {"day": today.isoformat(), "tracks": tracks, "beats": old["beats"] if old else {}}
+    data = {"day": today.isoformat(), "tracks": tracks, "rhythm": old.get("rhythm", {}) if old else {}}
     save(data)
     return data
 
@@ -94,7 +96,7 @@ def suits(track, wanted, words):
                      *track["instruments"]]).casefold()
     seasonal = SEASONAL & {*track["genres"], *track["moods"]} and not SEASONAL & set(words)
     return (5 * sum(word in text for word in words) + 2 * len({*wanted["moods"]} & {*track["moods"]})
-            + 2 * len({*wanted["genres"]} & {*track["genres"]}) - 20 * bool(seasonal))
+            + 4 * len({*wanted["genres"]} & {*track["genres"]}) - 20 * bool(seasonal))
 
 
 def rhythm(beats, wanted, before_lift):
@@ -138,8 +140,8 @@ def ranked(style, words=()):
                 print("    уже был в прошлом ролике")
                 continue
             key = str(track["id"])
-            if key not in data["beats"]:
-                data["beats"][key] = find_beats(file)
+            if key not in data["rhythm"]:
+                data["rhythm"][key] = find_beats(file)
                 save(data)
         except StationError as error:
             failed += 1
@@ -147,7 +149,7 @@ def ranked(style, words=()):
             if failed == 3:
                 break
             continue
-        beats = data["beats"][key]
+        beats = data["rhythm"][key]
         value = rhythm(beats, wanted, before)
         if value is None:
             print("    ритм неровный, пропускаю")

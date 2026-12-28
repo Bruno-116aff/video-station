@@ -41,6 +41,7 @@ MOTION_RATE = 10  # кадров в секунду для анализа дви�
 MOTION_SIZE = (64, 36)
 ASK_AT_ONCE = 3
 PASS_SCORE = 5
+LOUDNESS = -17.8  # средняя громкость музыки, дБ, как в ролике-образце
 CREDITS = "credits.txt"  # лицензия и строка об авторе музыки
 DRAFTS = 3  # столько черновиков на ролик, дальше только с --more
 DEFAULT_STYLE = "динамичный"
@@ -236,11 +237,15 @@ def find_beats(path):
     total = [sum(values) for values in zip(*bands)]
     span = round(4 * period)
     growth = {}
-    for beat in range(4, int((len(total) - 2 * span) / period)):
+    loud = statistics.quantiles(total, n=10)[8]
+    for beat in range(4, int((len(total) - 5 * span) / period)):
         at = round(first + beat * period)
         before = statistics.fmean(total[max(0, at - span):at])
         if before > max(total) / 100:
-            growth[beat] = statistics.fmean(total[at:at + span]) / before
+            # Сила должна продержаться четыре такта и быть близка к громким местам трека, а не мелькнуть.
+            held = statistics.fmean(total[at:at + 4 * span])
+            growth[beat] = (min(statistics.fmean(total[at:at + span]), held) / before
+                            * min(1, held / loud / 0.6))
     if growth:
         beat = max(growth, key=growth.get)
         if growth[beat] > 1.25:
@@ -816,6 +821,14 @@ def render(folder, plan, sources, size, quality, target):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def music_gain(file, start, duration):
+    """На сколько децибел поднять или опустить музыку, чтобы ролики звучали одинаково громко."""
+    result = subprocess.run([need_tool("ffmpeg"), "-hide_banner", "-ss", str(start), "-t", str(duration), "-i",
+                             str(file), "-vn", "-af", "volumedetect", "-f", "null", "-"], capture_output=True)
+    level = re.search(rb"mean_volume: (-?[\d.]+) dB", result.stderr)
+    return max(-6, min(10, LOUDNESS - float(level[1]))) if level else 0
+
+
 def finish(folder, plan, size, quality):
     """Соединяет планы, кладёт общий цвет, титр, затемнения, музыку и звуки."""
     work, duration = folder / "work", plan["duration"]
@@ -839,7 +852,8 @@ def finish(folder, plan, size, quality):
     if music:
         args += ["-ss", plan["music_start"], "-i", music.name]
         fade = min(2.5, duration / 4)
-        graph += (f";[1:a:0]aresample={effects.RATE},aformat=channel_layouts=stereo,apad,"
+        gain = music_gain(music, plan["music_start"], duration)
+        graph += (f";[1:a:0]volume={gain:.1f}dB,aresample={effects.RATE},aformat=channel_layouts=stereo,apad,"
                   f"atrim=0:{duration},afade=t=in:d=0.15,afade=t=out:st={duration - fade}:d={fade}[m]")
         voices.append("[m]")
     if sounds:
@@ -928,7 +942,8 @@ def review(db, folder, plan):
     notes, cuts = [], plan["cuts"]
     names = [cut["scene"] for cut in cuts]
     limit = director.read_style(plan["style"]).get("repeat", 3) if plan["style"] else 3
-    for name in sorted({name for name in names if name and names.count(name) > limit}):
+    for name in sorted({name for name in names if name and names.count(name) > limit}
+                       if not any(cut["segment"] for cut in cuts) else ()):
         notes.append(f"«{name}» показано {names.count(name)} раза, можно до {limit}")
     for n, cut in enumerate(cuts, 1):
         if n > 2 and cut["via"] in ("left", "right", "up", "down") and all(
@@ -993,6 +1008,33 @@ def show_board(db, folder):
     print(f"Длина {plan['duration']:.1f} с. Раскадровка: {folder / 'board.jpg'} (в ряду два плана по три кадра)")
 
 
+def fit_to_beats(db, data, period):
+    """Доли стали длиннее или короче: заново ищем начало планов, а где исходника мало, укорачиваем план."""
+    import index
+    rows = {row["id"]: row for row in index.segments(db)}
+    for number, cut in enumerate(data["cuts"], 1):
+        row = rows.get(cut.get("segment"))
+        if not row or "beats" not in cut or isinstance(cut.get("speed"), list):
+            continue
+        scene, wanted = cut["scene"], cut["beats"]
+        for beats, speed in dict.fromkeys(((wanted, cut.get("speed", 1)), (wanted, 1), (4, 1), (2, 1))):
+            if beats > wanted:
+                continue
+            try:
+                director.replace(db, trial := {**cut, "beats": beats, "speed": speed}, row, period)
+            except StationError:
+                continue
+            cut.update(trial, scene=scene)
+            break
+        else:
+            raise StationError(f"План {number} слишком короткий для этой музыки: замени его через swap")
+        if cut["beats"] != wanted:
+            print(f"План {number} стал короче: {cut['beats']} доли вместо {wanted}")
+    if data.get("title") and "beats" in data["cuts"][0]:
+        end = data["cuts"][0]["beats"] * period - 0.1
+        data["title"]["to"] = round(max(data["title"].get("from", 0) + 1, min(3, end)), 2)
+
+
 def cmd_music(db, args):
     """Меняет музыку в готовом проекте. Планы остаются, склейки сами лягут на новые доли."""
     folder = project_folder(args.project)
@@ -1002,6 +1044,7 @@ def cmd_music(db, args):
     beats = find_beats(music)
     if not beats:
         raise StationError("В этой музыке не нашёлся ровный ритм")
+    fit_to_beats(db, data, 60 / beats["bpm"])
     for old in folder.glob("music.*"):
         old.unlink()
     (folder / CREDITS).unlink(missing_ok=True)

@@ -300,6 +300,8 @@ def ask(codex, folder, style, rows, pool, places, slots, fits, clash):
             return check_answer(answer, pool, slots, fits, clash)
         except StationError as error:
             print(f"    не получилось: {error}")
+            if "home directory" in str(error):  # мы внутри песочницы Codex, вход в аккаунт не виден
+                break
             prompt += f"\nПрошлый ответ не подошёл: {error}."
     return None
 
