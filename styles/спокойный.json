@@ -1,0 +1,14 @@
+{
+ "about": "спокойный кинематографичный ролик: длинные ровные планы, мягкие растворения, каждое место один раз",
+ "music": {"bpm": [70, 100], "genres": ["ambient", "neoclassical", "orchestral"], "moods": ["peaceful", "calm", "dreamy", "reflective", "blissful"]},
+ "look": "film", "fade_in": 0.5, "fade_out": 2, "repeat": 1,
+ "title": {"from": 0.8, "to": 4, "y": 0.29},
+ "slots": [
+  {"beats": 6, "role": "начало"},
+  {"beats": 4, "mix": 0.5},
+  {"beats": 6, "mix": 0.5, "role": "главный", "lift": true},
+  {"beats": 4},
+  {"beats": 6, "mix": 0.5, "role": "главный"},
+  {"beats": 6, "mix": 0.5, "role": "финал"}
+ ]
+}

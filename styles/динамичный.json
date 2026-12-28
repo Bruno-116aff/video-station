@@ -1,0 +1,19 @@
+{
+ "about": "динамичный кинематографичный облёт места: короткие и длинные планы чередуются, влёты и рывки по движению камеры, свет идёт от дня к ночи",
+ "music": {"bpm": [70, 105], "genres": ["electronica", "pop", "rock", "hip-hop"], "moods": ["driving", "uplifting", "adventurous", "inspirational", "energetic"]},
+ "look": "film", "fade_in": 0.2, "fade_out": 1.3, "repeat": 3,
+ "title": {"from": 0.4, "to": 2.9, "y": 0.29},
+ "slots": [
+  {"beats": 4, "role": "начало"},
+  {"beats": 2, "via": "in"},
+  {"beats": 2, "speed": 2},
+  {"beats": 6, "speed": 2, "ramp": "in", "via": "in", "role": "главный", "lift": true},
+  {"beats": 2, "speed": 2, "via": "side"},
+  {"beats": 4},
+  {"beats": 4, "via": "side"},
+  {"beats": 2, "speed": 2},
+  {"beats": 6, "speed": 2, "ramp": "in", "via": "in", "role": "главный"},
+  {"beats": 2, "via": "side"},
+  {"beats": 4, "speed": 2, "via": "side", "role": "финал"}
+ ]
+}

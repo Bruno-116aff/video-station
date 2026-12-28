@@ -2,15 +2,18 @@
 import json
 import math
 import random
+import sqlite3
 import struct
 import unittest
 import wave
 from pathlib import Path
 
+import director
 import effects
 import motion
-from montage import (beat_counts, candidates, choose_segments, check_ranking, check_verdict, find_beats, lift_start,
-                     measure, pick_via, shot_moment, stretch)
+import music
+from montage import (beat_counts, candidates, check_ranking, check_verdict, find_beats, lift_start,
+                     measure, music_start, shot_moment, stretch)
 from station import StationError, probe
 from test_station import run_script, temp_folder, video
 
@@ -145,21 +148,6 @@ class EffectsTest(unittest.TestCase):
                 self.assertAlmostEqual(times[-1], 3.2)
                 self.assertEqual(times, sorted(times))
 
-    def test_via_follows_motion(self):
-        def row(x, light="ночь"):
-            return {"motion_in": f"[{x}, 0, 0]", "motion_out": f"[{x}, 0, 0]", "light": light}
-        self.assertEqual(pick_via(row(0.3), row(0.2), None), "right")
-        self.assertEqual(pick_via(row(-0.2), row(0), None), "left")
-        self.assertIsNone(pick_via(row(0.3), row(-0.3), None))
-        self.assertEqual(pick_via(row(0, "день"), row(0), None), "in")
-
-    def test_choice_skips_bad_and_repeats(self):
-        base = {"height": 16, "width": 9, "blur": 0, "grade": "сильный", "problems": "",
-                "size": "общий", "taken": "", "shot": "", "path": "a"}
-        rows = [{**base, "hash": "a", "start": 0}, {**base, "hash": "a", "start": 4},
-                {**base, "hash": "b", "start": 0, "blur": 0.5}, {**base, "hash": "c", "start": 1}]
-        self.assertEqual([r["hash"] for r in choose_segments(rows, 5)], ["a", "c"])
-
     def test_sounds_stay_in_range(self):
         path = temp_folder(self) / "s.wav"
         effects.write_sounds(path, 3, [(1, "in")], 2)
@@ -169,6 +157,101 @@ class EffectsTest(unittest.TestCase):
         values = struct.unpack(f"<{len(data) // 2}h", data)
         self.assertLess(max(map(abs, values)), 32000)
         self.assertGreater(max(map(abs, values[40000:48000])), 1000)
+
+
+def segment(n, **more):
+    return {"id": n, "hash": f"clip{n}", "path": f"a/{n}.mp4", "start": 0.0, "end": 5.0, "height": 2160,
+            "width": 3840, "fps": 30, "blur": 0, "grade": "обычный", "problems": "", "subject": f"место {n}",
+            "size": "общий", "light": "день", "tags": f"тег{n}", "use": "", "rating": None, "speed": 0.05,
+            "taken": f"2026-12-20T10:{n:02}:00", "shot": "2026-12-20", "motion_in": "[0, 0, 0]",
+            "motion_out": "[0, 0, 0]", **more}
+
+
+class DirectorTest(unittest.TestCase):
+    slots = [{"beats": 4, "role": "начало"}, {"beats": 2, "via": "side"}, {"beats": 4, "role": "главный"}]
+
+    def pick(self, rows, repeat=3):
+        return director.choose(rows, self.slots, {}, lambda slot, place: True, lambda *_: False, repeat)
+
+    def test_repeats_and_weak_shots_lose(self):
+        same = {"subject": "церковь", "tags": "церковь", "light": "закат"}
+        rows = [segment(0, **same), segment(1, **same), segment(2, grade="сильный"), segment(3, grade="сильный")]
+        self.assertEqual(self.pick(rows)[1:], [2, 3])
+        rows = [segment(1, blur=0.5), segment(2, problems="темно"), segment(3, grade="брак"), segment(4)]
+        self.assertEqual([row["id"] for row in director.usable(rows)], [4])
+
+    def test_same_picture_is_a_repeat(self):
+        a, b = segment(1), segment(2)
+        same, other = bytes([90] * 384), bytes([200] * 384)
+        self.assertGreater(director.likeness(a, b, {1: same, 2: same}),
+                           director.likeness(a, b, {1: same, 2: other}) + 0.4)
+
+    def test_dark_shot_loses(self):
+        rows = [segment(n) for n in range(4)]
+        looks = {n: bytes([5 if n == 1 else 60 * n + 40] * 384) for n in range(4)}
+        places = director.choose(rows, self.slots, looks, lambda *_: True, lambda *_: False, 3)
+        self.assertEqual(places, [0, 2, 3])
+        self.assertEqual(director.darkness(looks[1]), 1)
+
+    def test_via_follows_motion(self):
+        def row(x):
+            return {"motion_in": f"[{x}, 0, 0]", "motion_out": f"[{x}, 0, 0]"}
+        self.assertEqual(director.pick_via("side", row(0.3), row(0.2)), "right")
+        self.assertEqual(director.pick_via("side", row(-0.2), row(0)), "left")
+        self.assertEqual(director.pick_via("side", row(0.3), row(-0.3)), "in")
+        self.assertEqual(director.pick_via("side", row(0.3), row(0.3), ["right", None, "right"]), "in")
+        self.assertIsNone(director.pick_via(None, row(0.3), row(0.3)))
+
+    def test_slow_motion_needs_fast_camera(self):
+        self.assertEqual(director.slot_speed({"speed": 0.5}, segment(1)), 1)
+        self.assertEqual(director.slot_speed({"speed": 0.5}, segment(1, fps=60)), 0.5)
+        self.assertEqual(director.slot_speed({"speed": 2}, segment(1, speed=0.3)), 1)
+
+    def test_bad_answers_are_refused(self):
+        def check(*numbers, fits=lambda slot, place: True):
+            data = {"shots": [{"n": n, "scene": "Дом"} for n in numbers]}
+            return director.check_answer(data, [4, 7, 9, 12], self.slots, fits, lambda *_: False)
+        self.assertEqual(check(1, 2, 4), [(4, "дом"), (7, "дом"), (12, "дом")])
+        for numbers in ((1, 2), (2, 1, 3), (1, 1, 2), (0, 1, 2), (1, 2, 5)):
+            with self.assertRaises(StationError):
+                check(*numbers)
+        with self.assertRaises(StationError):
+            check(1, 2, 3, fits=lambda slot, place: place != 7)
+
+    def test_every_style_is_complete(self):
+        self.assertIn("динамичный", director.styles())
+        for name in director.styles():
+            style = director.read_style(name)
+            self.assertEqual(sum(bool(slot.get("lift")) for slot in style["slots"]), 1, name)
+            self.assertTrue(style["about"] and style["music"]["bpm"] and style["music"]["moods"], name)
+            self.assertFalse(any(slot.get("via") and slot.get("mix") for slot in style["slots"]), name)
+
+    def test_lift_meets_the_main_shot(self):
+        slots = [{"beats": 4}, {"beats": 4, "lift": True}]
+        self.assertAlmostEqual(music_start({"bpm": 60, "first": 0.5, "lift": 10.5}, slots), 6.5)
+        self.assertEqual(music_start({"bpm": 60, "first": 0.5}, slots), 0.5)
+
+
+class MusicTest(unittest.TestCase):
+    def post(self, license="https://creativecommons.org/licenses/by/4.0/"):
+        page = (f'<p>Calm piano.</p>Download <a href="{music.SITE}/wp-content/uploads/2026/01/a.mp3">MP3</a>'
+                f'<a href="{license}">license</a>')
+        return {"id": 1, "link": "https://example.com", "title": {"rendered": "A &#038; B"},
+                "content": {"rendered": page}, "class_list": ["post", "genre-pop-2", "mood-calm"]}
+
+    def test_only_free_license(self):
+        track = music.read_post(self.post())
+        self.assertEqual((track["title"], track["genres"], track["moods"]), ("A & B", ["pop"], ["calm"]))
+        self.assertIn("CC-BY 4.0", track["credit"])
+        self.assertIsNone(music.read_post(self.post("https://creativecommons.org/licenses/by-nc/4.0/")))
+
+    def test_words_and_rhythm(self):
+        track = music.read_post(self.post())
+        wanted = {"bpm": [70, 100], "genres": [], "moods": []}
+        self.assertGreater(music.suits(track, wanted, ["piano"]), music.suits(track, wanted, []))
+        self.assertIsNone(music.rhythm({"bpm": 80, "confidence": 2}, wanted, 8))
+        early, late = ({"bpm": 80, "confidence": 5, "lift": lift} for lift in (2, 20))
+        self.assertGreater(music.rhythm(late, wanted, 8), music.rhythm(early, wanted, 8))
 
 
 class MontageTest(unittest.TestCase):
@@ -201,7 +284,7 @@ class MontageTest(unittest.TestCase):
         self.assertRegex((self.folder / "brief.md").read_text("utf-8"), r"(119\.9|120\.0)\d? BPM")
 
         self.disk.rename(self.base / "отключён")
-        self.run_it(MONTAGE, "draft", "Мой ролик")
+        self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is")
         self.assertIn("не подключён", self.run_it(MONTAGE, "final", "Мой ролик", code=1))
         (self.base / "отключён").rename(self.disk)
         draft = probe(self.folder / "draft-1.mp4")
@@ -217,6 +300,34 @@ class MontageTest(unittest.TestCase):
         self.run_it(MONTAGE, "clean", "Мой ролик")
         self.assertFalse((self.folder / "draft-1.mp4").exists())
         self.assertTrue(final.exists() and (self.folder / "cut.json").exists())
+
+    def test_plan_by_style(self):
+        db = sqlite3.connect(self.base / "home" / "catalog.db")
+        db.execute("UPDATE segments SET grade='обычный', subject='поле', problems='', blur=0, light='день',"
+                   " size='общий', use='', tags='', what=''")
+        db.commit()
+        db.close()
+        out = self.run_it(MONTAGE, "plan", "Мой ролик", "--style", "динамичный", "--title", "Озеро", "--no-gpt")
+        self.assertIn("board.jpg", out)
+        self.assertTrue((self.folder / "board.jpg").exists())
+        data = json.loads((self.folder / "cut.json").read_text("utf-8"))
+        self.assertEqual((data["title"]["text"], data["title"]["sub"]), ("20.12", "Озеро"))
+        self.assertGreaterEqual(len(data["cuts"]), 3)
+        self.assertTrue((self.folder / "pool.jpg").exists())
+        number = data["cuts"][0]["segment"]
+        self.run_it(MONTAGE, "swap", "Мой ролик", f"2={number}")
+        data = json.loads((self.folder / "cut.json").read_text("utf-8"))
+        self.assertEqual(data["cuts"][1]["segment"], number)
+        self.assertIn("5=42", self.run_it(MONTAGE, "swap", "Мой ролик", "99=1", code=1))
+        self.assertIn("--as-is", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
+        self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is")
+        self.assertIn("не менялся", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
+        for number in (2, 3):
+            (self.folder / f"draft-{number}.json").write_text("{}", "utf-8")
+        self.assertIn("--more", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
+        click_track(self.base / "slow.wav", 75, 0.25, 30)
+        self.run_it(MONTAGE, "music", "Мой ролик", "--music", self.base / "slow.wav")
+        self.assertEqual(json.loads((self.folder / "beats.json").read_text("utf-8"))["bpm"] // 1, 75)
 
     def test_works_without_marks(self):
         self.assertIn("pick", self.run_it(MONTAGE, "look", "Мой ролик", code=1))
@@ -235,20 +346,20 @@ class MontageTest(unittest.TestCase):
         self.assertEqual([cut["beats"] for cut in data["cuts"]], [4, 4])
         data["cuts"][1]["mix"] = 0.4
         self.write(data["cuts"], snap=True)
-        out = self.run_it(MONTAGE, "draft", "Мой ролик")
+        out = self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is")
         self.assertIn("растворение", out)
         self.assertTrue((self.folder / "joints-1.jpg").exists())
         self.assertAlmostEqual(probe(self.folder / "draft-1.mp4")["duration"], 4.25, delta=0.1)
         data["cuts"][1].update(mix=0.4, speed=[1, 2])
         self.write(data["cuts"])
-        self.assertIn("mix", self.run_it(MONTAGE, "draft", "Мой ролик", code=1))
+        self.assertIn("mix", self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is", code=1))
 
     def test_carried_joints(self):
         cuts = [{"clip": "DJI_0001", "in": 1, "beats": 4, "ramp": "out"}]
         cuts += [{"clip": "DJI_0001", "in": 5, "beats": 4, "via": via} for via in ("left", "out")]
         self.write(cuts, title={"text": "Озеро", "sub": "лето"})
         self.run_it(MONTAGE, "look", "Мой ролик")
-        out = self.run_it(MONTAGE, "draft", "Мой ролик")
+        out = self.run_it(MONTAGE, "draft", "Мой ролик", "--as-is")
         self.assertIn("рывок влево", out)
         draft = probe(self.folder / "draft-1.mp4")
         self.assertAlmostEqual(draft["duration"], 6.25, delta=0.1)

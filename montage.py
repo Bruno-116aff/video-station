@@ -1,17 +1,15 @@
-"""Сборка ролика: отметки, частые кадры для Claude, биты музыки, черновик и финал.
+"""Сборка ролика: шаблон стиля, выбор планов, раскадровка, черновик и финал.
 
-  python montage.py new озеро --music D:\\track.mp3
-  (по желанию: лучшие моменты в data\\projects\\озеро\\marks.txt)
-  python montage.py pick озеро --style синематик
-  python montage.py look озеро
-  python montage.py plan озеро
-  (Claude смотрит brief.md и правит cut.json)
+  python montage.py new озеро --style динамичный --music auto
+  python montage.py plan озеро --style динамичный --title "Название места"
+  (монтажёр, GPT или Claude, смотрит board.jpg и правит cut.json)
+  python montage.py board озеро
   python montage.py draft озеро
-  (Claude смотрит joints-N.jpg и check-N.txt)
+  (монтажёр смотрит joints-N.jpg и check-N.txt)
   python montage.py final озеро
-  python montage.py final озеро --vertical
   python montage.py clean озеро
 
+Без индекса моменты отбирают pick и look, свои отметки пишутся в data\\projects\\озеро\\marks.txt.
 Черновик собирается из лёгких копий на ПК, поэтому внешний диск нужен только для pick, look и final.
 """
 import argparse
@@ -28,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
+import director
 import effects
 import motion
 from effects import needed, shown, stretch
@@ -42,6 +41,10 @@ MOTION_RATE = 10  # кадров в секунду для анализа дви�
 MOTION_SIZE = (64, 36)
 ASK_AT_ONCE = 3
 PASS_SCORE = 5
+LOUDNESS = -17.8  # средняя громкость музыки, дБ, как в ролике-образце
+CREDITS = "credits.txt"  # лицензия и строка об авторе музыки
+DRAFTS = 3  # столько черновиков на ролик, дальше только с --more
+DEFAULT_STYLE = "динамичный"
 KINDS = ["пролёт", "облёт", "проход рядом", "трюк", "взлёт или посадка", "статично", "брак"]
 JUDGE_SCHEMA = {
     "type": "object",
@@ -234,11 +237,15 @@ def find_beats(path):
     total = [sum(values) for values in zip(*bands)]
     span = round(4 * period)
     growth = {}
-    for beat in range(4, int((len(total) - 2 * span) / period)):
+    loud = statistics.quantiles(total, n=10)[8]
+    for beat in range(4, int((len(total) - 5 * span) / period)):
         at = round(first + beat * period)
         before = statistics.fmean(total[max(0, at - span):at])
         if before > max(total) / 100:
-            growth[beat] = statistics.fmean(total[at:at + span]) / before
+            # Сила должна продержаться четыре такта и быть близка к громким местам трека, а не мелькнуть.
+            held = statistics.fmean(total[at:at + 4 * span])
+            growth[beat] = (min(statistics.fmean(total[at:at + span]), held) / before
+                            * min(1, held / loud / 0.6))
     if growth:
         beat = max(growth, key=growth.get)
         if growth[beat] > 1.25:
@@ -477,17 +484,33 @@ def cmd_pick(db, args):
     return 1 if failed or (seen < len(items) and not args.no_gpt) else 0
 
 
+def find_music(args, style):
+    """Файл музыки и текст с лицензией: подобранные самой станцией или данные автором."""
+    if args.music == "auto":
+        import music as tracks  # music сам пользуется этим файлом
+        return tracks.pick(style, args.mood)
+    music = Path(args.music).resolve() if args.music else None
+    if music and not music.is_file():
+        raise StationError(f"Нет такого файла: {music}")
+    note = music.with_suffix(".txt") if music else None
+    return music, note.read_text(encoding="utf-8-sig") if note and note.is_file() else None
+
+
+def save_music(folder, music, credits):
+    if music:
+        shutil.copyfile(music, folder / f"music{music.suffix.lower()}")
+    if credits:
+        (folder / CREDITS).write_text(credits, encoding="utf-8")
+
+
 def cmd_new(db, args):
     folder = project_folder(args.project, must_exist=False)
     if folder.exists():
         raise StationError(f"Проект уже есть: {folder}")
-    music = Path(args.music).resolve() if args.music else None
-    if music and not music.is_file():
-        raise StationError(f"Нет такого файла: {music}")
+    music, credits = find_music(args, director.read_style(args.style or DEFAULT_STYLE))
     folder.mkdir(parents=True)
     (folder / "marks.txt").write_text(MARKS_HELP, encoding="utf-8")
-    if music:
-        shutil.copyfile(music, folder / f"music{music.suffix.lower()}")
+    save_music(folder, music, credits)
     print(f"Проект создан: {folder}. Моменты отберёт pick, свои можно вписать в marks.txt")
 
 
@@ -539,7 +562,7 @@ def cmd_look(db, args):
                      f" {clip['duration']:.1f} | {clip['width']}x{clip['height']} | {clip['fps']} |"
                      f" {sheet}: {start:.2f}-{end:.2f} с, шаг {step:.2f} с |")
     (folder / "brief.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"Готово. Задание для Claude: {folder / 'brief.md'}")
+    print(f"Готово. Задание для монтажёра: {folder / 'brief.md'}")
 
 
 def number_in(cut, key, default, low, high):
@@ -592,7 +615,8 @@ def load_plan(db, folder):
             "fade_in": number_in(data, "fade_in", 0, 0, 10),
             "fade_out": number_in(data, "fade_out", 1, 0, 10),
             "match": bool(data.get("match", True)), "sounds": bool(data.get("sounds", True)),
-            "look": data.get("look", "film"), "lift": None, "cuts": []}
+            "look": data.get("look", "film"), "lift": None, "cuts": [],
+            "style": data.get("style"), "vertical": bool(data.get("vertical", False))}
     if plan["look"] not in effects.LOOKS:
         raise StationError(f"cut.json: look это {', '.join(effects.LOOKS)}")
 
@@ -655,6 +679,7 @@ def load_plan(db, folder):
             "clip": clip, "start": start, "end": end, "speed": speed, "ramp": ramp, "via": via,
             "frames": last - frame,
             "at": position, "mix": round(number_in(cut, "mix", 0, 0, 2) * fps),
+            "segment": cut.get("segment"),
             "scene": str(cut.get("scene", "")), "x": number_in(cut, "x", 0.5, 0, 1), "fit": cut.get("fit"),
             "contrast": number_in(cut, "contrast", 1, 0.5, 2),
             "saturation": number_in(cut, "saturation", 1, 0, 3),
@@ -796,6 +821,14 @@ def render(folder, plan, sources, size, quality, target):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def music_gain(file, start, duration):
+    """На сколько децибел поднять или опустить музыку, чтобы ролики звучали одинаково громко."""
+    result = subprocess.run([need_tool("ffmpeg"), "-hide_banner", "-ss", str(start), "-t", str(duration), "-i",
+                             str(file), "-vn", "-af", "volumedetect", "-f", "null", "-"], capture_output=True)
+    level = re.search(rb"mean_volume: (-?[\d.]+) dB", result.stderr)
+    return max(-6, min(10, LOUDNESS - float(level[1]))) if level else 0
+
+
 def finish(folder, plan, size, quality):
     """Соединяет планы, кладёт общий цвет, титр, затемнения, музыку и звуки."""
     work, duration = folder / "work", plan["duration"]
@@ -819,7 +852,8 @@ def finish(folder, plan, size, quality):
     if music:
         args += ["-ss", plan["music_start"], "-i", music.name]
         fade = min(2.5, duration / 4)
-        graph += (f";[1:a:0]aresample={effects.RATE},aformat=channel_layouts=stereo,apad,"
+        gain = music_gain(music, plan["music_start"], duration)
+        graph += (f";[1:a:0]volume={gain:.1f}dB,aresample={effects.RATE},aformat=channel_layouts=stereo,apad,"
                   f"atrim=0:{duration},afade=t=in:d=0.15,afade=t=out:st={duration - fade}:d={fade}[m]")
         voices.append("[m]")
     if sounds:
@@ -849,73 +883,49 @@ def describe_plan(plan):
                    for n, cut in enumerate(plan["cuts"], 1))
 
 
-def choose_segments(rows, count):
-    """Лучшие фрагменты индекса: сначала по одному из клипа, потом вторые, другой крупности."""
-    tall = sum(row["height"] > row["width"] for row in rows) * 2 > len(rows)
-    rows = [row for row in rows if (row["height"] > row["width"]) == tall and row["blur"] < 0.1
-            and row["grade"] not in ("слабый", "брак") and not row["problems"]]
-    chosen = []
-    for limit in (1, 2):
-        for row in rows:
-            near = [old for old in chosen if old["hash"] == row["hash"]]
-            if (len(chosen) < count and len(near) < limit
-                    and all(old["size"] != row["size"] or abs(old["start"] - row["start"]) > 8
-                            for old in near)):
-                chosen.append(row)
-    return sorted(chosen, key=lambda row: (row["taken"] or row["shot"] or "", row["path"], row["start"]))
+def day_title(rows):
+    """Дата съёмки для титра: «25.12» или «25.12 – 27.12»."""
+    days = sorted({row["shot"] for row in rows if row["shot"]})
+    names = [".".join(day.split("-")[:0:-1]) for day in days]
+    return " – ".join(dict.fromkeys((names[0], names[-1]))) if names else ""
 
 
-def pick_via(one, two, last):
-    """Переход по движению камеры: рывок туда, куда и так едет картинка, иначе влёт."""
-    out, into = json.loads(one["motion_out"]), json.loads(two["motion_in"])
-    side = max((out[0], into[0]), key=abs)
-    if one["light"] != two["light"]:
-        return "in" if last != "in" else "out"
-    if abs(side) > 0.1 and out[0] * into[0] >= -0.002:
-        return "right" if side > 0 else "left"
-    return None
-
-
-def plan_from_index(db, args, beats):
-    """Динамичный монтаж по индексу: короткие планы, разгоны и переходы движением."""
+def plan_from_index(db, folder, args, beats):
+    """Монтаж по шаблону стиля: места, ритм и переходы из styles, планы из индекса."""
     import index  # index сам пользуется этим файлом
 
-    rows = choose_segments(index.find(db, args.index), args.shots or 12)
-    if len(rows) < 3:
-        raise StationError("В индексе мало подходящих фрагментов: измени слова или добавь видео")
+    style = director.read_style(args.style)
+    rows = index.find(db, args.index or [])
+    if args.last:
+        last = max((row["shot"] or "" for row in rows), default="")
+        rows = [row for row in rows if (row["shot"] or "") == last]
+    cuts, slots = director.direct(db, rows, style, 60 / beats["bpm"], index.STRIPS, folder, run_ffmpeg,
+                                  not args.no_gpt)
+    used = [row for row in rows if row["id"] in {cut["segment"] for cut in cuts}]
+    plan = {"style": args.style, "vertical": used[0]["height"] > used[0]["width"],
+            "fps": director.usual_rate(used), "fade_in": style.get("fade_in", 0.2),
+            "fade_out": style.get("fade_out", 1.3), "look": style.get("look", "film"),
+            "music_start": music_start(beats, slots), "cuts": cuts}
+    text, sub = day_title(used), args.title or ""
+    if style.get("title") and (text or sub):
+        plan["title"] = {"text": text or sub, "sub": sub if text else "", **style["title"]}
+        # Титр живёт только на первом плане: на втором фон уже другой.
+        first = cuts[0]["beats"] * 60 / beats["bpm"]
+        plan["title"]["to"] = round(max(plan["title"]["from"] + 1, min(style["title"]["to"], first - 0.1)), 2)
+    return plan
+
+
+def music_start(beats, slots):
+    """Откуда включить музыку, чтобы её подъём пришёлся на главное место шаблона."""
+    if "lift" not in beats:
+        return beats["first"]
     period = 60 / beats["bpm"]
-    cuts, last = [], None
-    for number, row in enumerate(rows):
-        clip = find_clip(db, row["path"])
-        track = json.loads(db.execute("SELECT track FROM clips WHERE hash = ?",
-                                      (row["hash"],)).fetchone()["track"])
-        ends = number in (0, len(rows) - 1)
-        count = 4 if ends or row["grade"] == "сильный" else 2
-        low, high = max(0.3, row["start"] - 1), min(clip["duration"] - 0.3, row["end"] + 2)
-        # Почти неподвижный план оживляет ускорение вдвое, последний оставляем спокойным.
-        tries = [(count, 1), (2, 1)]
-        if row["speed"] < 0.12 and number < len(rows) - 1:
-            tries.insert(0, (count, 2))
-        for count, speed in tries:
-            start = motion.calm_start(track, low, high, count * period * speed + 0.1, row["start"])
-            if start is not None:
-                break
-        else:
-            continue
-        cut = {"clip": row["path"], "in": round(start, 2), "beats": count,
-               "scene": f"{row['subject']}, {row['light']}, {row['size']}"}
-        if speed != 1:
-            cut["speed"] = speed
-        # Прямые склейки чередуются с рывками: если рывок везде, он перестаёт работать.
-        via = pick_via(rows[number - 1], row, last) if cuts and not cuts[-1].get("via") else None
-        if via:
-            cut["via"] = last = via
-        cuts.append(cut)
-    return {"fps": 29.97, "fade_in": 0.2, "fade_out": 1.6, "cuts": cuts}
+    start = beats["lift"] - director.lift_beats(slots) * period
+    return round(start, 2) if start >= 0 else lift_start(beats, [slot["beats"] for slot in slots])
 
 
 def save_plan(db, folder, plan, beats):
-    if beats and "lift" in beats:
+    if beats and "lift" in beats and "music_start" not in plan:
         plan["music_start"] = lift_start(beats, [cut["beats"] for cut in plan["cuts"]])
     path = folder / "cut.json"
     if path.exists():
@@ -923,20 +933,160 @@ def save_plan(db, folder, plan, beats):
         os.replace(path, folder / f"cut-{number}.json")
         print(f"Прежний список сохранён: cut-{number}.json")
     path.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
-    load_plan(db, folder)
     print(f"Планов: {len(plan['cuts'])}. Список склеек: {path}")
+    show_board(db, folder)
+
+
+def review(db, folder, plan):
+    """Ошибки, которые видно по списку склеек ещё до сборки. Рендер на них не тратим."""
+    notes, cuts = [], plan["cuts"]
+    names = [cut["scene"] for cut in cuts]
+    limit = director.read_style(plan["style"]).get("repeat", 3) if plan["style"] else 3
+    for name in sorted({name for name in names if name and names.count(name) > limit}
+                       if not any(cut["segment"] for cut in cuts) else ()):
+        notes.append(f"«{name}» показано {names.count(name)} раза, можно до {limit}")
+    for n, cut in enumerate(cuts, 1):
+        if n > 2 and cut["via"] in ("left", "right", "up", "down") and all(
+                old["via"] == cut["via"] for old in cuts[n - 3:n]):
+            notes.append(f"планы {n - 2}-{n}: {effects.VIA_NAMES[cut['via']]} три раза подряд")
+        if n > 1 and names[n - 1] and names[n - 1] == names[n - 2] and not cut["segment"]:
+            notes.append(f"планы {n - 1} и {n}: подряд одно и то же, «{names[n - 1]}»")
+        for m, old in enumerate(cuts[:n - 1], 1):
+            if (old["clip"]["hash"] == cut["clip"]["hash"]
+                    and min(old["end"], cut["end"]) - max(old["start"], cut["start"]) > 0.6):
+                notes.append(f"планы {m} и {n}: одни и те же секунды клипа")
+        if cut["ramp"] is None and cut["speed"][0] == cut["speed"][1]:
+            rate = (cut["clip"]["fps"] or 30) * cut["speed"][0]
+            if rate < 0.8 * float(plan["fps"]):
+                notes.append(f"план {n}: замедление порвётся, в клипе {cut['clip']['fps']:g} к/с")
+            elif cut["speed"][0] > 1 and cut["speed"][0] % 1:
+                notes.append(f"план {n}: скорость {cut['speed'][0]:g} даст дрожание, бери 1 или 2")
+    joints = [cut["via"] for cut in cuts[1:]]
+    if len(joints) > 4 and all(joints):
+        notes.append("переход движением на каждом стыке: оставь часть склеек прямыми")
+    if not 15 <= plan["duration"] <= 45:
+        notes.append(f"длина {plan['duration']:.0f} с, обычно 20–35")
+    title = plan["title"]
+    if title and len(cuts) > 1 and title["to"] > cuts[1]["at"] + 0.05:
+        notes.append("титр переходит на второй план: закончи его до первой склейки (to в title)")
+    if any(cut["segment"] for cut in cuts):
+        import index
+        notes += director.seen_faults(db, cuts, index.STRIPS)
+    if not music_file(folder):
+        notes.append("нет музыки: склейкам не под что попадать")
+    return notes
+
+
+def show_board(db, folder):
+    """Раскадровка без рендера: по три кадра на план (начало, середина, конец), два плана в ряд."""
+    plan = load_plan(db, folder)
+    work = folder / "work-board"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    size = "180:320" if plan["vertical"] else "320:180"
+    try:
+        frame = 0
+        for cut in plan["cuts"]:
+            proxy = proxy_path(cut["clip"]["hash"])
+            if not proxy.exists():
+                make_proxy(library(db), cut["clip"])
+            length = cut["end"] - cut["start"]
+            for share in (0.05, 0.5, 0.95):
+                run_ffmpeg(["-ss", cut["start"] + share * length, "-i", proxy, "-frames:v", "1", "-vf",
+                            f"scale={size}:force_original_aspect_ratio=increase,crop={size}",
+                            "-q:v", "3", work / f"{frame:03}.jpg"])
+                frame += 1
+        run_ffmpeg(["-i", work / "%03d.jpg", "-frames:v", "1", "-update", "1", "-vf",
+                    f"tile=6x{math.ceil(frame / 6)}:padding=4", "-q:v", "3", folder / "board.jpg"])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    for n, cut in enumerate(plan["cuts"], 1):
+        print(f"{n}. {clock(cut['at'])}, {cut['frames'] / float(plan['fps']):.1f} с, {joint_name(cut) if n > 1 else 'начало'},"
+              f" {cut['scene'] or 'без описания'}: {cut['clip']['path'].rsplit('/', 1)[-1]} с {clock(cut['start'])}")
+    notes = review(db, folder, plan)
+    print("\n".join(["Замечания по списку: " + ("нет" if not notes else ""), *("  " + n for n in notes)]))
+    print(f"Длина {plan['duration']:.1f} с. Раскадровка: {folder / 'board.jpg'} (в ряду два плана по три кадра)")
+
+
+def fit_to_beats(db, data, period):
+    """Доли стали длиннее или короче: заново ищем начало планов, а где исходника мало, укорачиваем план."""
+    import index
+    rows = {row["id"]: row for row in index.segments(db)}
+    for number, cut in enumerate(data["cuts"], 1):
+        row = rows.get(cut.get("segment"))
+        if not row or "beats" not in cut or isinstance(cut.get("speed"), list):
+            continue
+        scene, wanted = cut["scene"], cut["beats"]
+        for beats, speed in dict.fromkeys(((wanted, cut.get("speed", 1)), (wanted, 1), (4, 1), (2, 1))):
+            if beats > wanted:
+                continue
+            try:
+                director.replace(db, trial := {**cut, "beats": beats, "speed": speed}, row, period)
+            except StationError:
+                continue
+            cut.update(trial, scene=scene)
+            break
+        else:
+            raise StationError(f"План {number} слишком короткий для этой музыки: замени его через swap")
+        if cut["beats"] != wanted:
+            print(f"План {number} стал короче: {cut['beats']} доли вместо {wanted}")
+    if data.get("title") and "beats" in data["cuts"][0]:
+        end = data["cuts"][0]["beats"] * period - 0.1
+        data["title"]["to"] = round(max(data["title"].get("from", 0) + 1, min(3, end)), 2)
+
+
+def cmd_music(db, args):
+    """Меняет музыку в готовом проекте. Планы остаются, склейки сами лягут на новые доли."""
+    folder = project_folder(args.project)
+    data = json.loads((folder / "cut.json").read_text(encoding="utf-8-sig"))
+    style = director.read_style(args.style or data.get("style") or DEFAULT_STYLE)
+    music, credits = find_music(args, style)
+    beats = find_beats(music)
+    if not beats:
+        raise StationError("В этой музыке не нашёлся ровный ритм")
+    fit_to_beats(db, data, 60 / beats["bpm"])
+    for old in folder.glob("music.*"):
+        old.unlink()
+    (folder / CREDITS).unlink(missing_ok=True)
+    save_music(folder, music, credits)
+    (folder / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    data["music_start"] = music_start(beats, style["slots"])
+    (folder / "cut.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    show_board(db, folder)
+
+
+def cmd_swap(db, args):
+    """Меняет планы на фрагменты индекса: 5=42 ставит фрагмент №42 на место пятого плана."""
+    import index
+    folder = project_folder(args.project)
+    data = json.loads((folder / "cut.json").read_text(encoding="utf-8-sig"))
+    beats = json.loads((folder / "beats.json").read_text(encoding="utf-8")) or {}
+    period = 60 / number_in({**beats, **data}, "bpm", None, 40, 240)
+    rows = {row["id"]: row for row in index.segments(db)}
+    for text in args.pairs:
+        pair = re.fullmatch(r"(\d+)=(\d+)", text)
+        if not pair or not 1 <= int(pair[1]) <= len(data["cuts"]) or int(pair[2]) not in rows:
+            raise StationError(f"{text}: нужно «номер плана=номер фрагмента», например 5=42")
+        director.replace(db, data["cuts"][int(pair[1]) - 1], rows[int(pair[2])], period)
+    (folder / "cut.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    show_board(db, folder)
+
+
+def cmd_board(db, args):
+    show_board(db, project_folder(args.project))
 
 
 def cmd_plan(db, args):
-    """Пишет cut.json по правилам из RULES.md. Claude потом правит, а не сочиняет с нуля."""
+    """Пишет cut.json по правилам из RULES.md. Монтажёр потом правит, а не сочиняет с нуля."""
     folder = project_folder(args.project)
-    if args.index is not None:
+    if args.index is not None or args.style:
+        args.style = args.style or DEFAULT_STYLE
         music = music_file(folder)
         beats = find_beats(music) if music else None
         if not beats:
             raise StationError("Для монтажа по индексу нужна музыка с ритмом: new ... --music")
         (folder / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
-        return save_plan(db, folder, plan_from_index(db, args, beats), beats)
+        return save_plan(db, folder, plan_from_index(db, folder, args, beats), beats)
     shots = args.shots or 6
     marks = read_marks(db, folder)
     moments = [{**mark, "place": 0, "scene": f"отметка {n}"} for n, mark in enumerate(marks)]
@@ -1059,7 +1209,8 @@ def check_joints(plan, video, folder, version):
         notes = []
         if top > 0.5:
             notes.append("быстрый поворот, возможен смаз")
-        if cut["scene"] and cut["scene"] in [c["scene"] for c in plan["cuts"][:number - 1]]:
+        if (cut["scene"] and not cut["segment"]
+                and cut["scene"] in [c["scene"] for c in plan["cuts"][:number - 1]]):
             notes.append("то же место уже было")
         warnings += len(notes)
         lines.append(f"план {number}: {(edges[number] - edges[number - 1]) / fps:.1f} с,"
@@ -1099,13 +1250,28 @@ def check_joints(plan, video, folder, version):
 def cmd_draft(db, args):
     folder = project_folder(args.project)
     plan = load_plan(db, folder)
+    plan["vertical"] = plan["vertical"] or args.vertical
+    version = next_version(folder, "draft", "json")
+    last = folder / f"draft-{version - 1}.json"
+    if (last.exists() and last.read_bytes() == (folder / "cut.json").read_bytes()
+            and last.with_suffix(".mp4").exists() and not args.more):
+        print(f"cut.json не менялся после черновика {version - 1}, новый не нужен. Собрать всё равно: --more")
+        return 1
+    if version > DRAFTS and not args.more:
+        raise StationError(f"Уже {version - 1} черновика. Покажи автору последний и спроси, что править."
+                           " Если автор просит ещё один: --more")
+    notes = review(db, folder, plan)
+    if notes:
+        print("Замечания по списку:\n  " + "\n  ".join(notes))
+        if not args.as_is:
+            raise StationError("Сначала исправь замечания: swap или правка cut.json. Если план хорош и так,"
+                               " посмотри на board.jpg и собери с --as-is")
     sources = []
     for cut in plan["cuts"]:
         proxy = proxy_path(cut["clip"]["hash"])
         sources.append(proxy if proxy.exists() else make_proxy(library(db), cut["clip"]))
-    version = next_version(folder, "draft")
     target = folder / f"draft-{version}.mp4"
-    size = (720, 1280) if args.vertical else (1280, 720)
+    size = (720, 1280) if plan["vertical"] else (1280, 720)
     quality = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]
     render(folder, plan, sources, size, quality, target)
     shutil.copyfile(folder / "cut.json", folder / f"draft-{version}.json")
@@ -1118,6 +1284,7 @@ def cmd_draft(db, args):
 def cmd_final(db, args):
     folder = project_folder(args.project)
     plan = load_plan(db, folder)
+    plan["vertical"] = plan["vertical"] or args.vertical
     root = library(db)
     sources = [root / cut["clip"]["path"] for cut in plan["cuts"]]
     missing = [str(s) for s in sources if not s.exists()]
@@ -1128,8 +1295,8 @@ def cmd_final(db, args):
     short = min(2160, max(min(c["clip"]["width"], c["clip"]["height"]) for c in plan["cuts"]))
     short = args.height or (2160 if short >= 2160 else 1440 if short >= 1440 else 1080)
     wide = short * 16 // 9
-    size = (short, wide) if args.vertical else (wide, short)
-    stem = f"{folder.name}_{'9x16' if args.vertical else '16x9'}"
+    size = (short, wide) if plan["vertical"] else (wide, short)
+    stem = f"{folder.name}_{'9x16' if plan['vertical'] else '16x9'}"
     target = done / f"{stem}-{next_version(done, stem)}.mp4"
     quality = ["-c:v", "libx264", "-preset", "medium", "-crf", "17",
                "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
@@ -1139,6 +1306,12 @@ def cmd_final(db, args):
     for file in folder.iterdir():
         if file.is_file() and not file.name.startswith("draft-"):
             shutil.copyfile(file, saved / file.name)
+    credits = folder / CREDITS
+    if credits.exists():
+        shutil.copyfile(credits, target.with_suffix(".txt"))
+        print(f"Строка об авторе музыки для описания ролика: {target.with_suffix('.txt')}")
+    elif music_file(folder):
+        print("ВНИМАНИЕ: нет credits.txt с лицензией музыки. Проверь права до публикации")
     print(f"Финал {size[0]}x{size[1]}, {plan['duration']:.1f} с: {target}")
 
 
@@ -1165,13 +1338,18 @@ def main():
             ("pick", cmd_pick, "самому отобрать моменты по движению и через GPT"),
             ("look", cmd_look, "сделать частые кадры вокруг отметок и найти биты"),
             ("plan", cmd_plan, "самому составить cut.json по правилам из RULES.md"),
+            ("music", cmd_music, "заменить музыку, планы оставить"),
+            ("swap", cmd_swap, "заменить планы фрагментами индекса: 5=42"),
+            ("board", cmd_board, "раскадровка и замечания по cut.json без рендера"),
             ("draft", cmd_draft, "собрать черновик по cut.json"),
             ("final", cmd_final, "собрать финал из оригиналов"),
             ("clean", cmd_clean, "удалить черновики и лёгкие копии проекта с ПК")):
         p = sub.add_parser(name, help=text)
         p.add_argument("project")
-        if name == "new":
-            p.add_argument("--music", help="файл с музыкой")
+        if name in ("new", "music"):
+            p.add_argument("--music", default="auto" if name == "music" else None, help="файл с музыкой или auto: подобрать самому")
+            p.add_argument("--style", help=f"стиль для подбора музыки: {', '.join(director.styles())}")
+            p.add_argument("--mood", nargs="*", default=[], help="слова о музыке по-английски: calm piano")
         if name == "pick":
             p.add_argument("words", nargs="*", help="слова для выбора клипов, без них последняя"
                                                     " выгрузка")
@@ -1180,12 +1358,21 @@ def main():
             p.add_argument("--count", type=int, default=20, help="сколько моментов оставить")
             p.add_argument("--no-gpt", action="store_true", help="отобрать только по движению")
         if name == "plan":
-            p.add_argument("--shots", type=int, help="сколько планов взять, обычно 6, по индексу 12")
+            p.add_argument("--shots", type=int, help="сколько планов взять без индекса, обычно 6")
             p.add_argument("--index", nargs="*", metavar="слово",
-                           help="динамичный монтаж из индекса, слова сужают выбор")
+                           help="монтаж из индекса, слова сужают выбор")
+            p.add_argument("--style", help=f"шаблон монтажа: {', '.join(director.styles())}")
+            p.add_argument("--title", help="подпись под датой, обычно название места")
+            p.add_argument("--last", action="store_true", help="только последний съёмочный день")
+            p.add_argument("--no-gpt", action="store_true", help="планы выбирает только ПК")
             p.add_argument("--pace", type=float, default=4, help="примерная длина плана, секунд")
         if name in ("draft", "final"):
             p.add_argument("--vertical", action="store_true", help="9:16 для Shorts и Reels")
+        if name == "swap":
+            p.add_argument("pairs", nargs="+", metavar="план=фрагмент")
+        if name == "draft":
+            p.add_argument("--as-is", action="store_true", help="собрать, несмотря на замечания по списку")
+            p.add_argument("--more", action="store_true", help=f"собрать, даже если черновиков уже {DRAFTS}")
         if name == "final":
             p.add_argument("--height", type=int, choices=(1080, 1440, 2160))
         p.set_defaults(run=action)

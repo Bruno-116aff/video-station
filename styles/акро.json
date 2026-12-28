@@ -1,0 +1,20 @@
+{
+ "about": "энергичный акро-ролик с дрона FPV: трюки, пролёты рядом с предметами, короткие планы, влёты на трюках",
+ "music": {"bpm": [80, 140], "genres": ["electronica", "rock", "hip-hop", "funk"], "moods": ["driving", "energetic", "excited", "intense", "epic", "fun"]},
+ "look": "film", "fade_in": 0, "fade_out": 0.8, "repeat": 4,
+ "title": {"from": 0.3, "to": 2.2, "y": 0.29},
+ "slots": [
+  {"beats": 4, "role": "начало", "tags": ["трюк", "пролёт"]},
+  {"beats": 2, "via": "in"},
+  {"beats": 2},
+  {"beats": 4, "via": "side", "tags": ["трюк"]},
+  {"beats": 4, "via": "in", "role": "главный", "tags": ["трюк"], "lift": true},
+  {"beats": 2},
+  {"beats": 2, "via": "side"},
+  {"beats": 4, "tags": ["трюк"]},
+  {"beats": 2, "via": "in"},
+  {"beats": 2},
+  {"beats": 6, "speed": 0.5, "via": "in", "role": "главный", "tags": ["трюк"]},
+  {"beats": 4, "role": "финал"}
+ ]
+}

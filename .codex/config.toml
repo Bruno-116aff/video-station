@@ -1,0 +1,8 @@
+# Настройки Codex только для этой папки. Действуют, когда автор подтвердил, что доверяет проекту.
+# Сеть нужна станции для описаний GPT и музыки, внешний диск для импорта и финала.
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+[sandbox_workspace_write]
+network_access = true
+writable_roots = ['E:\video-station-damp']
