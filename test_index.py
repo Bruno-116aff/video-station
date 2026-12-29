@@ -121,5 +121,58 @@ class IndexTest(unittest.TestCase):
         self.assertEqual([row["id"] for row in index.segments(self.db)], [row["id"] for row in rows])
 
 
+class ParallelTest(unittest.TestCase):
+    def test_clips_are_measured_in_order(self):
+        base = temp_folder(self)
+        (base / "disk").mkdir()
+        (base / "card").mkdir()
+        for number, seconds in ((1, 8), (2, 4), (3, 5)):
+            video(base / "card" / f"DJI_000{number}.MP4", f"testsrc2=s=320x180:r=30:d={seconds}")
+        run_script(self, SCRIPT, base / "home", "init", base / "disk")
+        run_script(self, SCRIPT, base / "home", "import", base / "card", "--no-gpt")
+        with mock.patch.object(station, "HOME", base / "home"):
+            db = station.connect()
+        self.addCleanup(db.close)
+        paths = [row["path"][-8:] for row in db.execute(
+            "SELECT c.path FROM segments s JOIN clips c USING (hash) ORDER BY s.id")]
+        self.assertEqual(paths, sorted(paths))
+        self.assertEqual(len(set(paths)), 3)
+
+    def describe(self, answers):
+        """Два съёмочных дня по 30 фрагментов, answers(номер запроса, фрагменты) отвечает за GPT."""
+        base = temp_folder(self)
+        with mock.patch.object(station, "HOME", base):
+            db = station.connect()
+        self.addCleanup(db.close)
+        index.prepare(db)
+        for day in ("2026-12-01", "2026-12-02"):
+            db.execute("INSERT INTO clips (hash, path, shot) VALUES (?, ?, ?)", (day, day, day))
+            db.executemany("INSERT INTO segments (hash, start, end, move, blur) VALUES (?, ?, ?, '', 0)",
+                           [(day, n, n + 1) for n in range(30)])
+        calls = []
+
+        def group(codex, part, known):
+            calls.append(part)
+            return answers(len(calls), part)
+
+        with mock.patch.object(index, "describe_group", group), \
+                mock.patch.object(index, "find_tool", lambda name: name):
+            left = index.describe_new(db)
+        done = db.execute("SELECT count(*) FROM segments WHERE grade IS NOT NULL").fetchone()[0]
+        self.assertEqual(left + done, 60)
+        return left, calls
+
+    def test_days_do_not_mix_and_one_error_is_retried(self):
+        left, calls = self.describe(
+            lambda number, part: "сбой" if number == 1 else [shot(n + 1) for n in range(len(part))])
+        self.assertEqual((left, len(calls)), (0, 7))
+        self.assertTrue(all(len({row["day"] for row in part}) == 1 for part in calls))
+
+    def test_stops_at_the_limit(self):
+        left, calls = self.describe(lambda number, part: "лимит")
+        self.assertEqual(left, 60)
+        self.assertLessEqual(len(calls), 2 + index.REQUESTS)
+
+
 if __name__ == "__main__":
     unittest.main()

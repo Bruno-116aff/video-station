@@ -4,8 +4,10 @@
 говорит GPT по полоскам кадров, до 12 фрагментов в одном запросе. Каждый клип разбирается один раз.
 """
 import json
+import os
 import re
 import statistics
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 
 import motion
 from montage import (MOTION_RATE, MOTION_SIZE, clock, make_proxy, measure, proxy_path,
@@ -19,6 +21,8 @@ SHORT, LONG = 3, 6  # секунд в одном фрагменте
 SPLIT_COST = 0.03  # больше: фрагментов меньше, меньше: граница на каждом изменении движения
 SHARP_RATE, SHARP_SIDE = 5, 240
 PER_REQUEST = 12
+REQUESTS = 5  # столько запросов к GPT идёт одновременно
+PROCESSES = max(1, min(4, (os.cpu_count() or 2) // 2))  # столько клипов ПК меряет одновременно
 GRADES = ["сильный", "обычный", "слабый", "брак"]
 LIGHTS = ["день", "пасмурно", "закат или рассвет", "сумерки", "ночь", "помещение"]
 SIZES = ["общий", "средний", "близкий", "вид сверху"]
@@ -214,24 +218,52 @@ def make_strip(proxy, segment):
                 "-q:v", "3", STRIPS / strip_name(segment)])
 
 
-def measure_new(db):
-    """Замеры на ПК для клипов, которых ещё нет в индексе."""
-    clips = db.execute("SELECT * FROM clips WHERE hash NOT IN (SELECT hash FROM segments)"
-                       " ORDER BY shot, path").fetchall()
-    failed = 0
-    for number, clip in enumerate(clips, 1):
-        print(f"[{number}/{len(clips)}] делю на фрагменты: {clip['path']}", flush=True)
+def measure_one(root, clip):
+    """Замеры и полоски кадров одного клипа. Работает в отдельном процессе, базу не трогает."""
+    try:
+        proxy = make_proxy(root, clip)
+        rows, found = measure_clip(proxy, clip["duration"])
+        for segment in found:
+            segment["hash"] = clip["hash"]
+            make_strip(proxy, segment)
+        return rows, found
+    except StationError as error:
+        return str(error)
+
+
+def measure_all(db, clips):
+    """Меряет клипы в нескольких процессах, а ответы отдаёт по порядку съёмки."""
+    roots = []
+    for clip in clips:
         try:
-            root = None if proxy_path(clip["hash"]).exists() else library(db)
-            proxy = make_proxy(root, clip)
-            rows, found = measure_clip(proxy, clip["duration"])
-            for segment in found:
-                segment["hash"] = clip["hash"]
-                make_strip(proxy, segment)
+            roots.append(None if proxy_path(clip["hash"]).exists() else library(db))
         except StationError as error:
+            roots.append(error)
+    if len(clips) < 2 or PROCESSES < 2:
+        for root, clip in zip(roots, clips):
+            yield clip, str(root) if isinstance(root, StationError) else measure_one(root, clip)
+        return
+    with ProcessPoolExecutor(min(PROCESSES, len(clips))) as pool:
+        jobs = [root if isinstance(root, StationError) else pool.submit(measure_one, root, clip)
+                for root, clip in zip(roots, clips)]
+        for clip, job in zip(clips, jobs):
+            yield clip, str(job) if isinstance(job, StationError) else job.result()
+
+
+def measure_new(db):
+    """Замеры на ПК для клипов, которых ещё нет в индексе. В базу пишет только этот процесс."""
+    clips = [dict(row) for row in db.execute(
+        "SELECT * FROM clips WHERE hash NOT IN (SELECT hash FROM segments) ORDER BY shot, path")]
+    failed = 0
+    if clips:
+        print(f"Делю на фрагменты, клипов: {len(clips)}", flush=True)
+    for number, (clip, answer) in enumerate(measure_all(db, clips), 1):
+        print(f"[{number}/{len(clips)}] {clip['path']}", flush=True)
+        if isinstance(answer, str):
             failed += 1
-            print(f"    не получилось: {error}")
+            print(f"    не получилось: {answer}")
             continue
+        rows, found = answer
         for segment in found:
             db.execute(f"INSERT INTO segments ({', '.join(segment)})"
                        f" VALUES ({', '.join('?' * len(segment))})", tuple(segment.values()))
@@ -286,30 +318,52 @@ def save_shot(db, segment, shot):
 
 def describe_new(db):
     """Описания GPT для фрагментов без описания. Возвращает, сколько осталось."""
-    waiting = db.execute("SELECT s.* FROM segments s JOIN clips c USING (hash) WHERE s.grade IS NULL"
+    waiting = db.execute("SELECT s.*, c.shot AS day FROM segments s JOIN clips c USING (hash)"
+                         " WHERE s.grade IS NULL"
                          " ORDER BY coalesce(c.taken, c.shot), c.path, s.start").fetchall()
     codex = find_tool("codex") if waiting else None
     if waiting and not codex:
         print(f"Codex не найден, без описания фрагментов: {len(waiting)}")
         return len(waiting)
-    groups = [waiting[i:i + PER_REQUEST] for i in range(0, len(waiting), PER_REQUEST)]
-    left = len(waiting)
-    for group in groups:  # по очереди, чтобы одно и то же место в разных запросах называлось одинаково
-        known = [row[0] for row in db.execute("SELECT subject FROM segments WHERE subject IS NOT NULL"
-                                              " GROUP BY subject ORDER BY max(id) DESC LIMIT 40")]
-        print(f"GPT описывает фрагменты, осталось {left}", flush=True)
-        for _ in range(2):
-            answer = describe_group(codex, group, known)
-            if not isinstance(answer, str):
+    days = {}
+    for segment in waiting:
+        days.setdefault(segment["day"], []).append(segment)
+    queues = {day: [(part[i:i + PER_REQUEST], 1) for i in range(0, len(part), PER_REQUEST)]
+              for day, part in days.items()}
+    left, in_a_row, running = len(waiting), 0, {}
+    if waiting:
+        print(f"GPT описывает фрагменты: {left}", flush=True)
+    with ThreadPoolExecutor(REQUESTS) as pool:
+        while True:
+            while in_a_row < 3 and len(running) < REQUESTS and any(queues.values()):
+                # Сначала разные дни: тогда одно и то же место чаще называется одинаково.
+                busy = [day for day, _, _ in running.values()]
+                day = min((day for day in queues if queues[day]),
+                          key=lambda day: (busy.count(day), -len(queues[day])))
+                group, attempt = queues[day].pop(0)
+                known = [row[0] for row in db.execute(
+                    "SELECT subject FROM segments WHERE subject IS NOT NULL"
+                    " GROUP BY subject ORDER BY max(id) DESC LIMIT 40")]
+                running[pool.submit(describe_group, codex, group, known)] = day, group, attempt
+            if not running:
                 break
-            print(f"    не получилось: {answer}")
-        else:
-            print("Две ошибки подряд, останавливаюсь. Возможно, GPT недоступен или кончился лимит.")
-            break
-        for shot in answer:
-            save_shot(db, group[shot["n"] - 1], shot)
-        db.commit()
-        left -= len(group)
+            for job in wait(running, return_when=FIRST_COMPLETED).done:
+                day, group, attempt = running.pop(job)
+                answer = job.result()
+                if isinstance(answer, str):
+                    in_a_row += 1
+                    print(f"    не получилось: {answer}", flush=True)
+                    if attempt < 2:
+                        queues[day].insert(0, (group, attempt + 1))
+                    continue
+                in_a_row = 0
+                for shot in answer:
+                    save_shot(db, group[shot["n"] - 1], shot)
+                db.commit()
+                left -= len(group)
+                print(f"    осталось {left}", flush=True)
+    if in_a_row >= 3:
+        print("Три ошибки подряд, останавливаюсь. Возможно, GPT недоступен или кончился лимит.")
     return left
 
 
